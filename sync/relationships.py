@@ -63,16 +63,11 @@ class TagManager:
                 "tags.page_size": self.page_size,
             },
         ):
-            groups = self.api.list_tag_groups(self.game_id, self.page_size)
-            grouped_tags: List[Dict[str, Any]] = []
-            for group in groups:
-                group_name = group.get("name") or group.get("group_name")
-                group_id = group.get("id") or group.get("group_id")
-                if group_name and group_id is not None:
+            for group in self.api.list_tag_groups(self.game_id, self.page_size):
+                if group.get("name") and group.get("id") is not None:
                     with self._lock:
-                        self._group_name_to_id[self._normalize_key(str(group_name))] = int(group_id)
-                    grouped_tags.extend(self.api.list_tag_group_tags(self.game_id, int(group_id), self.page_size))
-            for tag in self.api.list_tags(self.game_id, self.page_size, include=["group"]) + grouped_tags:
+                        self._group_name_to_id[self._normalize_key(str(group["name"]))] = int(group["id"])
+            for tag in self.api.list_tags(self.game_id, self.page_size, include=["group"]):
                 name = tag.get("name") or tag.get("tag_name")
                 tag_id = tag.get("id") or tag.get("tag_id")
                 tag_group_id: int | None = None

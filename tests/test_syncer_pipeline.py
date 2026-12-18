@@ -91,21 +91,16 @@ class _TagApiStub:
         self.tag_game_ids: list[int] = []
         self.group_game_ids: list[int] = []
         self.patch_tag_calls: list[tuple[int, int | None]] = []
-        self.associate_calls: list[tuple[int, int]] = []
         self.add_mod_tag_calls: list[tuple[int, int]] = []
         self.delete_mod_tag_calls: list[tuple[int, int]] = []
 
     def list_tags(self, game_id: int, page_size: int, *, include: list[str] | None = None) -> list[dict]:
         del game_id, page_size, include
-        return [tag for tag in self.tags if not isinstance(tag.get("group"), dict)]
+        return list(self.tags)
 
     def list_tag_groups(self, game_id: int, page_size: int) -> list[dict]:
         del game_id, page_size
         return list(self.tag_groups)
-
-    def list_tag_group_tags(self, game_id: int, group_id: int, page_size: int) -> list[dict]:
-        del game_id, page_size
-        return [tag for tag in self.tags if isinstance(tag.get("group"), dict) and tag["group"].get("id") == group_id]
 
     def get_mod_tags(self, ow_mod_id: int) -> list[int]:
         del ow_mod_id
@@ -159,9 +154,6 @@ class _TagApiStub:
                 )
                 tag["group"] = {"id": int(group_id), "name": group_name or f"Group {group_id}"}
             break
-
-    def associate_game_tag(self, game_id: int, tag_id: int) -> None:
-        self.associate_calls.append((game_id, tag_id))
 
     def add_mod_tag(self, ow_mod_id: int, tag_id: int) -> None:
         self.add_mod_tag_calls.append((ow_mod_id, tag_id))
@@ -247,7 +239,6 @@ class SyncerPipelineTests(unittest.TestCase):
         manager.sync_mod_tags(100, ["Gameplay"])
 
         self.assertEqual(api.add_tag_calls, [])
-        self.assertEqual(api.associate_calls, [])
         self.assertEqual(api.add_mod_tag_calls, [])
         self.assertEqual(api.delete_mod_tag_calls, [])
 
@@ -265,7 +256,6 @@ class SyncerPipelineTests(unittest.TestCase):
 
         self.assertEqual(api.add_tag_calls, ["Gameplay"])
         self.assertEqual(api.tag_game_ids, [3])
-        self.assertEqual(api.associate_calls, [])  # Creation already associates the game's tag.
         self.assertEqual(api.add_mod_tag_calls, [(100, 101)])
         self.assertEqual(api.delete_mod_tag_calls, [])
 

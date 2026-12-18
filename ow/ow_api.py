@@ -1235,30 +1235,10 @@ class OWClient:
 
         return [item for item in list_all_pages(fetch) if isinstance(item, dict)]
 
-    def list_tag_groups(
-        self,
-        game_id: int,
-        page_size: int,
-    ) -> List[Dict[str, Any]]:
+    def list_tag_groups(self, game_id: int, page_size: int) -> List[Dict[str, Any]]:
         def fetch(page: int) -> Dict[str, Any]:
             response = self.request(
-                "get",
-                "/tag-groups",
-                params={
-                    "game_id": game_id,
-                    "page_size": _clamp_page_size(page_size),
-                    "page": page,
-                },
-            )
-            response.raise_for_status()
-            return response.json()
-
-        return [item for item in list_all_pages(fetch) if isinstance(item, dict)]
-
-    def list_tag_group_tags(self, game_id: int, group_id: int, page_size: int) -> List[Dict[str, Any]]:
-        def fetch(page: int) -> Dict[str, Any]:
-            response = self.request(
-                "get", f"/tag-groups/{group_id}/tags",
+                "get", "/tag-groups",
                 params={"game_id": game_id, "page_size": _clamp_page_size(page_size), "page": page},
             )
             response.raise_for_status()
@@ -1315,20 +1295,6 @@ class OWClient:
             logging.warning(
                 "Failed to patch tag %s: %s %s",
                 tag_id,
-                response.status_code,
-                (response.text or "")[:200],
-            )
-
-    def associate_game_tag(self, game_id: int, tag_id: int) -> None:
-        response = self.request(
-            "post",
-            f"/games/{game_id}/tags/{tag_id}",
-        )
-        if not self.is_success(response) and response.status_code != 409:
-            logging.warning(
-                "Failed to associate tag %s with game %s: %s %s",
-                tag_id,
-                game_id,
                 response.status_code,
                 (response.text or "")[:200],
             )
@@ -1770,10 +1736,6 @@ def ow_list_tags(api: OWClient, game_id: int, page_size: int) -> List[Dict[str, 
     return api.list_tags(game_id, page_size)
 
 
-def ow_list_tag_groups(api: OWClient, game_id: int, page_size: int) -> List[Dict[str, Any]]:
-    return api.list_tag_groups(game_id, page_size)
-
-
 def ow_add_tag(api: OWClient, name: str, game_id: int, group_id: int | None = None) -> int:
     return api.add_tag(name, game_id=game_id, group_id=group_id)
 
@@ -1790,10 +1752,6 @@ def ow_patch_tag(
     group_id: int | None = None,
 ) -> None:
     api.patch_tag(tag_id, name=name, group_id=group_id)
-
-
-def ow_associate_game_tag(api: OWClient, game_id: int, tag_id: int) -> None:
-    api.associate_game_tag(game_id, tag_id)
 
 
 def ow_get_mod_tags(api: OWClient, mod_id: int) -> List[int]:
