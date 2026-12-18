@@ -117,8 +117,9 @@ class TagManager:
                 "tags.prune": self.prune,
             },
         ):
-            desired_tag_ids = self._resolve_grouped_tag_ids(normalized_groups)
-            desired_tag_ids.extend(self._resolve_tag_ids(tag_names, group_id=None))
+            desired_tag_ids, grouped_ok = self._resolve_grouped_tag_ids(normalized_groups)
+            flat_tag_ids, flat_ok = self._resolve_tag_ids(tag_names, group_id=None)
+            desired_tag_ids.extend(flat_tag_ids)
             unique_desired_tag_ids: List[int] = []
             seen_tag_ids: set[int] = set()
             for tag_id in desired_tag_ids:
@@ -147,19 +148,28 @@ class TagManager:
                 if tag_id not in current_tag_id_set:
                     self.api.add_mod_tag(ow_mod_id, tag_id)
                     current_tag_id_set.add(tag_id)
-            if self.prune:
+            if self.prune and grouped_ok and flat_ok:
                 for tag_id in current_tag_ids:
                     if tag_id not in desired_tag_id_set:
                         self.api.delete_mod_tag(ow_mod_id, tag_id)
+            elif self.prune:
+                OW_LOG.warning(
+                    "Skip tag pruning for mod %s because not all tags could be resolved",
+                    ow_mod_id,
+                )
 
-    def _resolve_grouped_tag_ids(self, tag_groups: List[SourceTagGroup]) -> List[int]:
+    def _resolve_grouped_tag_ids(self, tag_groups: List[SourceTagGroup]) -> tuple[List[int], bool]:
         desired_tag_ids: List[int] = []
+        resolved = True
         for tag_group in tag_groups:
             group_id = self._resolve_group_id(tag_group.name)
             if group_id is None:
+                resolved = False
                 continue
-            desired_tag_ids.extend(self._resolve_tag_ids(tag_group.tags, group_id=group_id))
-        return desired_tag_ids
+            ids, group_resolved = self._resolve_tag_ids(tag_group.tags, group_id=group_id)
+            desired_tag_ids.extend(ids)
+            resolved = resolved and group_resolved
+        return desired_tag_ids, resolved
 
     def _resolve_group_id(self, group_name: str) -> int | None:
         key = self._normalize_key(group_name)
@@ -177,8 +187,9 @@ class TagManager:
             self._group_name_to_id[key] = group_id
             return group_id
 
-    def _resolve_tag_ids(self, tag_names: List[str], *, group_id: int | None) -> List[int]:
+    def _resolve_tag_ids(self, tag_names: List[str], *, group_id: int | None) -> tuple[List[int], bool]:
         desired_tag_ids: List[int] = []
+        resolved = True
         for tag_name in tag_names:
             key = self._normalize_key(tag_name)
             if not key:
@@ -191,6 +202,7 @@ class TagManager:
                         tag_id = self.api.add_tag(tag_name, group_id=group_id)
                     except (requests.RequestException, RuntimeError) as exc:
                         OW_LOG.warning("Failed to add tag %s: %s", tag_name, exc)
+                        resolved = False
                         continue
                     self.api.associate_game_tag(self.game_id, tag_id)
                     self._name_to_id[key] = tag_id
@@ -209,7 +221,7 @@ class TagManager:
                     else:
                         self._tag_id_to_group_id[tag_id] = group_id
             desired_tag_ids.append(tag_id)
-        return desired_tag_ids
+        return desired_tag_ids, resolved
 
     @staticmethod
     def _unique_tag_names(tag_names: List[str]) -> List[str]:

@@ -298,6 +298,56 @@ class SyncerPipelineTests(unittest.TestCase):
             [(100, 101), (100, 102), (100, 103), (100, 104), (100, 105), (100, 106)],
         )
 
+    def test_tag_manager_keeps_existing_tags_when_creation_is_denied(self) -> None:
+        api = _TagApiStub(current_tag_ids=[42])
+
+        def denied(_name, *, group_id=None):
+            raise RuntimeError("403 Forbidden")
+
+        api.add_tag = denied
+        manager = self.syncer.TagManager(api, 3, 50, enabled=True, prune=True)
+        manager.sync_mod_tags(100, ["new tag"])
+
+        self.assertEqual(api.current_tag_ids, [42])
+        self.assertEqual(api.delete_mod_tag_calls, [])
+
+    def test_tag_manager_keeps_existing_tags_when_group_creation_is_denied(self) -> None:
+        api = _TagApiStub(current_tag_ids=[42])
+
+        def denied(_name):
+            raise RuntimeError("403 Forbidden")
+
+        api.add_tag_group = denied
+        manager = self.syncer.TagManager(api, 3, 50, enabled=True, prune=True)
+        manager.sync_mod_tags(100, [], [SourceTagGroup("new group", ["new tag"])])
+
+        self.assertEqual(api.current_tag_ids, [42])
+        self.assertEqual(api.delete_mod_tag_calls, [])
+
+    def test_tag_manager_adds_known_tags_without_pruning_when_another_is_denied(self) -> None:
+        api = _TagApiStub(tags=[{"id": 44, "name": "Known"}], current_tag_ids=[42])
+
+        def denied(_name, *, group_id=None):
+            raise RuntimeError("403 Forbidden")
+
+        api.add_tag = denied
+        manager = self.syncer.TagManager(api, 3, 50, enabled=True, prune=True)
+        manager.preload()
+        manager.sync_mod_tags(100, ["Known", "new tag"])
+
+        self.assertEqual(api.current_tag_ids, [42, 44])
+        self.assertEqual(api.add_mod_tag_calls, [(100, 44)])
+        self.assertEqual(api.delete_mod_tag_calls, [])
+
+    def test_tag_manager_still_prunes_when_all_tags_resolve(self) -> None:
+        api = _TagApiStub(tags=[{"id": 44, "name": "Known"}], current_tag_ids=[42, 44])
+        manager = self.syncer.TagManager(api, 3, 50, enabled=True, prune=True)
+        manager.preload()
+        manager.sync_mod_tags(100, ["Known"])
+
+        self.assertEqual(api.current_tag_ids, [44])
+        self.assertEqual(api.delete_mod_tag_calls, [(100, 42)])
+
     def _payload(self, item_id: str):
         mod = types.SimpleNamespace(item_id=item_id)
         return self.syncer.ModPayload(
