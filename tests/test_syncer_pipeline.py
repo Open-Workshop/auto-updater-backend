@@ -88,6 +88,8 @@ class _TagApiStub:
         self.add_tag_calls: list[str] = []
         self.add_tag_requests: list[tuple[str, int | None]] = []
         self.add_tag_group_calls: list[str] = []
+        self.tag_game_ids: list[int] = []
+        self.group_game_ids: list[int] = []
         self.patch_tag_calls: list[tuple[int, int | None]] = []
         self.associate_calls: list[tuple[int, int]] = []
         self.add_mod_tag_calls: list[tuple[int, int]] = []
@@ -95,17 +97,22 @@ class _TagApiStub:
 
     def list_tags(self, game_id: int, page_size: int, *, include: list[str] | None = None) -> list[dict]:
         del game_id, page_size, include
-        return list(self.tags)
+        return [tag for tag in self.tags if not isinstance(tag.get("group"), dict)]
 
     def list_tag_groups(self, game_id: int, page_size: int) -> list[dict]:
         del game_id, page_size
         return list(self.tag_groups)
 
+    def list_tag_group_tags(self, game_id: int, group_id: int, page_size: int) -> list[dict]:
+        del game_id, page_size
+        return [tag for tag in self.tags if isinstance(tag.get("group"), dict) and tag["group"].get("id") == group_id]
+
     def get_mod_tags(self, ow_mod_id: int) -> list[int]:
         del ow_mod_id
         return list(self.current_tag_ids)
 
-    def add_tag(self, name: str, *, group_id: int | None = None) -> int:
+    def add_tag(self, name: str, *, game_id: int, group_id: int | None = None) -> int:
+        self.tag_game_ids.append(game_id)
         self.add_tag_calls.append(name)
         self.add_tag_requests.append((name, group_id))
         tag_id = self.next_tag_id
@@ -124,7 +131,8 @@ class _TagApiStub:
         self.tags.append(tag_entry)
         return tag_id
 
-    def add_tag_group(self, name: str) -> int:
+    def add_tag_group(self, name: str, *, game_id: int) -> int:
+        self.group_game_ids.append(game_id)
         self.add_tag_group_calls.append(name)
         group_id = self.next_group_id
         self.next_group_id += 1
@@ -224,6 +232,7 @@ class SyncerPipelineTests(unittest.TestCase):
     def test_tag_manager_uses_grouped_tags_by_name_without_recreating_them(self) -> None:
         api = _TagApiStub(
             tags=[{"id": 42, "name": "Gameplay", "group": {"id": 1, "name": "Version"}}],
+            tag_groups=[{"id": 1, "name": "Version"}],
             current_tag_ids=[42],
         )
         manager = self.syncer.TagManager(
@@ -255,7 +264,8 @@ class SyncerPipelineTests(unittest.TestCase):
         manager.sync_mod_tags(100, ["Gameplay", "Gameplay", "Gameplay"])
 
         self.assertEqual(api.add_tag_calls, ["Gameplay"])
-        self.assertEqual(api.associate_calls, [(3, 101)])
+        self.assertEqual(api.tag_game_ids, [3])
+        self.assertEqual(api.associate_calls, [])  # Creation already associates the game's tag.
         self.assertEqual(api.add_mod_tag_calls, [(100, 101)])
         self.assertEqual(api.delete_mod_tag_calls, [])
 
@@ -281,6 +291,7 @@ class SyncerPipelineTests(unittest.TestCase):
         )
 
         self.assertEqual(api.add_tag_group_calls, ["Miscellaneous", "Type", "Genre", "Category"])
+        self.assertEqual(api.group_game_ids, [3, 3, 3, 3])
         self.assertEqual(
             api.add_tag_requests,
             [
@@ -301,7 +312,7 @@ class SyncerPipelineTests(unittest.TestCase):
     def test_tag_manager_keeps_existing_tags_when_creation_is_denied(self) -> None:
         api = _TagApiStub(current_tag_ids=[42])
 
-        def denied(_name, *, group_id=None):
+        def denied(_name, *, game_id, group_id=None):
             raise RuntimeError("403 Forbidden")
 
         api.add_tag = denied
@@ -314,7 +325,7 @@ class SyncerPipelineTests(unittest.TestCase):
     def test_tag_manager_keeps_existing_tags_when_group_creation_is_denied(self) -> None:
         api = _TagApiStub(current_tag_ids=[42])
 
-        def denied(_name):
+        def denied(_name, *, game_id):
             raise RuntimeError("403 Forbidden")
 
         api.add_tag_group = denied
@@ -327,7 +338,7 @@ class SyncerPipelineTests(unittest.TestCase):
     def test_tag_manager_adds_known_tags_without_pruning_when_another_is_denied(self) -> None:
         api = _TagApiStub(tags=[{"id": 44, "name": "Known"}], current_tag_ids=[42])
 
-        def denied(_name, *, group_id=None):
+        def denied(_name, *, game_id, group_id=None):
             raise RuntimeError("403 Forbidden")
 
         api.add_tag = denied

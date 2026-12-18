@@ -63,13 +63,16 @@ class TagManager:
                 "tags.page_size": self.page_size,
             },
         ):
-            for group in self.api.list_tag_groups(self.game_id, self.page_size):
+            groups = self.api.list_tag_groups(self.game_id, self.page_size)
+            grouped_tags: List[Dict[str, Any]] = []
+            for group in groups:
                 group_name = group.get("name") or group.get("group_name")
                 group_id = group.get("id") or group.get("group_id")
                 if group_name and group_id is not None:
                     with self._lock:
                         self._group_name_to_id[self._normalize_key(str(group_name))] = int(group_id)
-            for tag in self.api.list_tags(self.game_id, self.page_size, include=["group"]):
+                    grouped_tags.extend(self.api.list_tag_group_tags(self.game_id, int(group_id), self.page_size))
+            for tag in self.api.list_tags(self.game_id, self.page_size, include=["group"]) + grouped_tags:
                 name = tag.get("name") or tag.get("tag_name")
                 tag_id = tag.get("id") or tag.get("tag_id")
                 tag_group_id: int | None = None
@@ -180,7 +183,7 @@ class TagManager:
             if group_id is not None:
                 return group_id
             try:
-                group_id = self.api.add_tag_group(group_name)
+                group_id = self.api.add_tag_group(group_name, game_id=self.game_id)
             except (requests.RequestException, RuntimeError) as exc:
                 OW_LOG.warning("Failed to add tag group %s: %s", group_name, exc)
                 return None
@@ -199,12 +202,11 @@ class TagManager:
                 current_group_id = self._tag_id_to_group_id.get(tag_id) if tag_id else None
                 if not tag_id:
                     try:
-                        tag_id = self.api.add_tag(tag_name, group_id=group_id)
+                        tag_id = self.api.add_tag(tag_name, game_id=self.game_id, group_id=group_id)
                     except (requests.RequestException, RuntimeError) as exc:
                         OW_LOG.warning("Failed to add tag %s: %s", tag_name, exc)
                         resolved = False
                         continue
-                    self.api.associate_game_tag(self.game_id, tag_id)
                     self._name_to_id[key] = tag_id
                     self._id_to_name[tag_id] = tag_name
                     self._tag_id_to_group_id[tag_id] = group_id

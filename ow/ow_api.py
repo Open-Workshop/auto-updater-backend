@@ -1255,8 +1255,19 @@ class OWClient:
 
         return [item for item in list_all_pages(fetch) if isinstance(item, dict)]
 
-    def add_tag(self, name: str, *, group_id: int | None = None) -> int:
-        payload: Dict[str, Any] = {"name": self.limits.limit_tag_name(name)}
+    def list_tag_group_tags(self, game_id: int, group_id: int, page_size: int) -> List[Dict[str, Any]]:
+        def fetch(page: int) -> Dict[str, Any]:
+            response = self.request(
+                "get", f"/tag-groups/{group_id}/tags",
+                params={"game_id": game_id, "page_size": _clamp_page_size(page_size), "page": page},
+            )
+            response.raise_for_status()
+            return response.json()
+
+        return [item for item in list_all_pages(fetch) if isinstance(item, dict)]
+
+    def add_tag(self, name: str, *, game_id: int, group_id: int | None = None) -> int:
+        payload: Dict[str, Any] = {"name": self.limits.limit_tag_name(name), "game_id": game_id}
         if group_id is not None:
             payload["group_id"] = int(group_id)
         response = self.request(
@@ -1273,11 +1284,11 @@ class OWClient:
             return tag_id
         raise RuntimeError("Failed to parse tag id from response")
 
-    def add_tag_group(self, name: str) -> int:
+    def add_tag_group(self, name: str, *, game_id: int) -> int:
         response = self.request(
             "post",
             "/tag-groups",
-            json={"name": self.limits.limit_tag_name(name)},
+            json={"name": self.limits.limit_tag_name(name), "game_id": game_id},
         )
         if not self.is_success(response):
             raise RuntimeError(
@@ -1763,12 +1774,12 @@ def ow_list_tag_groups(api: OWClient, game_id: int, page_size: int) -> List[Dict
     return api.list_tag_groups(game_id, page_size)
 
 
-def ow_add_tag(api: OWClient, name: str, group_id: int | None = None) -> int:
-    return api.add_tag(name, group_id=group_id)
+def ow_add_tag(api: OWClient, name: str, game_id: int, group_id: int | None = None) -> int:
+    return api.add_tag(name, game_id=game_id, group_id=group_id)
 
 
-def ow_add_tag_group(api: OWClient, name: str) -> int:
-    return api.add_tag_group(name)
+def ow_add_tag_group(api: OWClient, name: str, game_id: int) -> int:
+    return api.add_tag_group(name, game_id=game_id)
 
 
 def ow_patch_tag(
