@@ -10,6 +10,7 @@ from urllib.parse import urlparse
 import requests
 
 from core.proxy_stats import proxy_error_type, record_proxy_request
+from core.proxy_catalog import allocator
 from core.http_utils import ProxyPool, RetryPolicy, mask_proxy, is_dns_error
 
 
@@ -83,9 +84,6 @@ class SteamClient:
         last_exc: Exception | None = None
         for attempt in range(1, attempts + 1):
             proxy = self.proxy_pool.next()
-            if proxy:
-                kwargs = dict(kwargs)
-                kwargs["proxies"] = {"http": proxy, "https": proxy}
 
             if self.policy.request_delay > 0:
                 now = time.monotonic()
@@ -95,7 +93,12 @@ class SteamClient:
 
             start = time.monotonic()
             try:
-                response = requests.request(method, url, timeout=timeout, **kwargs)
+                with allocator.lease(proxy) as allocation:
+                    proxy = allocation.url
+                    request_kwargs = dict(kwargs)
+                    if proxy:
+                        request_kwargs["proxies"] = {"http": proxy, "https": proxy}
+                    response = requests.request(method, url, timeout=timeout, **request_kwargs)
             except requests.RequestException as exc:
                 last_exc = exc
                 if proxy:

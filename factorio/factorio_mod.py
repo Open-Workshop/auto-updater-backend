@@ -4,7 +4,7 @@ import asyncio
 import hashlib
 import re
 import time
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, closing, contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -13,6 +13,11 @@ from urllib.parse import quote, urljoin, urlparse
 
 import aiohttp
 import requests
+from aiohttp_socks import ProxyConnector
+from aiohttp_socks._errors import ProxyConnectionError, ProxyError, ProxyTimeoutError
+from core.proxy_catalog import allocator
+from core.http_utils import parse_proxy_url
+from core.proxy_stats import record_proxy_request, proxy_error_type
 
 from core.log_tags import tagged_logger
 from core.utils import ensure_dir, extension_from_headers
@@ -180,6 +185,27 @@ def _latest_release(payload: Dict[str, Any]) -> Dict[str, Any] | None:
     return tail if isinstance(tail, dict) else None
 
 
+@contextmanager
+def _factorio_request(url, **kwargs):
+    with allocator.lease() as allocation:
+        proxy = allocation.url
+        if proxy:
+            kwargs['proxies'] = {'http': proxy, 'https': proxy}
+        started = time.monotonic()
+        try:
+            with closing(requests.get(url, **kwargs)) as response:
+                yield response
+                if proxy:
+                    record_proxy_request(proxy=proxy, success=response.status_code < 400,
+                                         elapsed_seconds=time.monotonic()-started,
+                                         error_type=proxy_error_type(status_code=response.status_code))
+        except requests.RequestException as exc:
+            if proxy:
+                record_proxy_request(proxy=proxy, success=False, elapsed_seconds=time.monotonic()-started,
+                                     error_type=proxy_error_type(exc))
+            raise
+
+
 def list_factorio_mod_names(
     page: int,
     page_size: int = FACTORIO_CATALOG_PAGE_SIZE,
@@ -196,14 +222,10 @@ def list_factorio_mod_names(
         "version": version,
         "hide_deprecated": "true" if hide_deprecated else "false",
     }
-    response = requests.get(
-        f"{FACTORIO_API_BASE}/mods",
-        params=params,
-        headers={"User-Agent": "openworkshop-mirror/2.0"},
-        timeout=timeout,
-    )
-    response.raise_for_status()
-    payload = response.json()
+    with _factorio_request(f"{FACTORIO_API_BASE}/mods", params=params,
+                           headers={"User-Agent": "openworkshop-mirror/2.0"}, timeout=timeout) as response:
+        response.raise_for_status()
+        payload = response.json()
     if not isinstance(payload, dict):
         return []
     results = payload.get("results")
@@ -245,44 +267,38 @@ def download_factorio_mod_archive(
     )
     attempts = max(1, int(retries) + 1)
     for attempt in range(1, attempts + 1):
-        response: requests.Response | None = None
         temp_path: Path | None = None
         try:
-            response = requests.get(
-                archive_url,
-                headers={"User-Agent": "openworkshop-mirror/2.0"},
-                stream=True,
-                timeout=timeout,
-            )
-            if response.status_code != 200:
-                if response.status_code >= 500 and attempt < attempts:
-                    FACTORIO_LOG.warning(
-                        "Factorio archive request failed for %s (%s): HTTP %s",
-                        mod_name,
-                        version,
-                        response.status_code,
-                    )
-                    continue
+            with _factorio_request(archive_url, headers={"User-Agent":"openworkshop-mirror/2.0"}, stream=True, timeout=timeout) as response:
+                if response.status_code != 200:
+                    if response.status_code >= 500 and attempt < attempts:
+                        FACTORIO_LOG.warning(
+                            "Factorio archive request failed for %s (%s): HTTP %s",
+                            mod_name,
+                            version,
+                            response.status_code,
+                        )
+                        continue
+                    else:
+                        FACTORIO_LOG.warning(
+                            "Factorio archive request failed for %s (%s): HTTP %s",
+                            mod_name,
+                            version,
+                            response.status_code,
+                        )
+                        return None
                 else:
-                    FACTORIO_LOG.warning(
-                        "Factorio archive request failed for %s (%s): HTTP %s",
-                        mod_name,
-                        version,
-                        response.status_code,
-                    )
-                    return None
-            else:
-                temp_path = target_path.with_suffix(f"{target_path.suffix}.part")
-                digest = hashlib.sha256()
-                with temp_path.open("wb") as handle:
-                    for chunk in response.iter_content(chunk_size=1024 * 1024):
-                        if not chunk:
-                            continue
-                        handle.write(chunk)
-                        digest.update(chunk)
-                temp_path.replace(target_path)
-                temp_path = None
-                return target_path
+                    temp_path = target_path.with_suffix(f"{target_path.suffix}.part")
+                    digest = hashlib.sha256()
+                    with temp_path.open("wb") as handle:
+                        for chunk in response.iter_content(chunk_size=1024 * 1024):
+                            if not chunk:
+                                continue
+                            handle.write(chunk)
+                            digest.update(chunk)
+                    temp_path.replace(target_path)
+                    temp_path = None
+                    return target_path
         except requests.RequestException as exc:
             if attempt >= attempts:
                 FACTORIO_LOG.warning(
@@ -301,8 +317,6 @@ def download_factorio_mod_archive(
             )
             time.sleep(delay)
         finally:
-            if response is not None:
-                response.close()
             if temp_path is not None and temp_path.exists():
                 try:
                     temp_path.unlink()
@@ -484,12 +498,17 @@ class FactorioPortalClient:
         timeout_value: int,
         session: aiohttp.ClientSession | None,
     ):
-        if session is not None:
-            yield session
-            return
-        timeout_cfg = aiohttp.ClientTimeout(total=timeout_value)
-        async with aiohttp.ClientSession(timeout=timeout_cfg) as direct_session:
-            yield direct_session
+        async with allocator.async_lease() as allocation:
+            proxy = allocation.url
+            timeout_cfg = aiohttp.ClientTimeout(total=timeout_value)
+            if proxy and parse_proxy_url(proxy).is_socks:
+                async with aiohttp.ClientSession(timeout=timeout_cfg, connector=ProxyConnector.from_url(proxy)) as proxied:
+                    yield proxied, None, proxy
+            elif session is not None:
+                yield session, proxy, proxy
+            else:
+                async with aiohttp.ClientSession(timeout=timeout_cfg) as direct_session:
+                    yield direct_session, proxy, proxy
 
     def list_mod_names(
         self,
@@ -520,13 +539,17 @@ class FactorioPortalClient:
         attempts = self.retries + 1
         for attempt in range(1, attempts + 1):
             await self._throttle.wait()
+            started = time.monotonic()
             try:
-                async with self._session_for_request(timeout_value, session) as active_session:
+                async with self._session_for_request(timeout_value, session) as (active_session, request_proxy, chosen_proxy):
                     async with active_session.get(
                         url,
                         headers={"User-Agent": "openworkshop-mirror/2.0"},
                         timeout=timeout_value,
+                        **({"proxy":request_proxy} if request_proxy else {}),
                     ) as response:
+                        if chosen_proxy:
+                            record_proxy_request(proxy=chosen_proxy, success=response.status < 400, elapsed_seconds=time.monotonic()-started, error_type=proxy_error_type(status_code=response.status))
                         if response.status == 404:
                             FACTORIO_LOG.warning("Factorio mod not found: %s", item_id)
                             return None
@@ -557,8 +580,10 @@ class FactorioPortalClient:
                         return FactorioMod.from_api_json(str(item_id), payload)
             except (
                 aiohttp.ClientError,
+                requests.RequestException,
                 asyncio.TimeoutError,
                 asyncio.IncompleteReadError,
+                ProxyConnectionError, ProxyError, ProxyTimeoutError,
             ) as exc:
                 if attempt >= attempts:
                     FACTORIO_LOG.warning("Factorio mod fetch failed for %s: %s", item_id, exc)
@@ -601,13 +626,17 @@ class FactorioPortalClient:
                 for attempt in range(1, attempts + 1):
                     temp_path: Path | None = None
                     await self._throttle.wait()
+                    started = time.monotonic()
                     try:
-                        async with self._session_for_request(timeout_value, session) as active_session:
+                        async with self._session_for_request(timeout_value, session) as (active_session, request_proxy, chosen_proxy):
                             async with active_session.get(
                                 url,
                                 headers={"User-Agent": "openworkshop-mirror/2.0"},
                                 timeout=timeout_value,
+                                **({"proxy":request_proxy} if request_proxy else {}),
                             ) as response:
+                                if chosen_proxy and response.status != 200:
+                                    record_proxy_request(proxy=chosen_proxy, success=False, elapsed_seconds=time.monotonic()-started, error_type=proxy_error_type(status_code=response.status))
                                 if response.status != 200:
                                     if response.status >= 500 and attempt < attempts:
                                         delay = self.retry_backoff * (2 ** (attempt - 1))
@@ -639,11 +668,15 @@ class FactorioPortalClient:
                                         digest.update(chunk)
                                 temp_path.replace(path)
                                 temp_path = None
+                                if chosen_proxy:
+                                    record_proxy_request(proxy=chosen_proxy, success=True, elapsed_seconds=time.monotonic()-started)
                                 return (res_type, url, path, digest.hexdigest())
                     except (
                         aiohttp.ClientError,
+                        requests.RequestException,
                         asyncio.TimeoutError,
                         asyncio.IncompleteReadError,
+                        ProxyConnectionError, ProxyError, ProxyTimeoutError,
                     ) as exc:
                         if attempt >= attempts:
                             FACTORIO_LOG.warning(

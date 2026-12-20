@@ -235,7 +235,8 @@ async def new_instance_page(request: web.Request) -> web.Response:
     """New instance page handler."""
     settings: UISettings = request.app["settings"]
     flash, flash_kind = _flash_from_request(request)
-    context = _editor_context(settings, None)
+    parser_type = str(request.query.get("parser_type") or default_parser_type())
+    context = _editor_context(settings, None, parser_type=parser_type)
     return web.Response(text=_new_instance_page(settings, context, flash, flash_kind), content_type="text/html")
 
 
@@ -448,11 +449,16 @@ async def save_instance(request: web.Request) -> web.StreamResponse:
     parser_secret_values: dict[str, str] = {}
     parser_secret_refs: dict[str, str] = {}
     for secret_spec in contract.secret_specs:
-        raw_value = str(form.get(secret_spec.form_field) or "").strip()
+        if secret_spec.form_field not in form and original_name:
+            old_ref = model.parser_secret_refs.get(secret_spec.key)
+            raw_value = await _run_blocking(read_secret_value, settings.namespace, old_ref, secret_spec.secret_data_key) if old_ref else ""
+        else:
+            raw_value = str(form.get(secret_spec.form_field) or "").strip()
         parser_secret_values[secret_spec.key] = raw_value
         parser_secret_refs[secret_spec.key] = (
             managed_secret_name(name, parser_type, secret_spec.key) if raw_value else ""
         )
+    runner_proxy_url = parser_secret_values.get("runnerProxySecretRef", "")
     updated_model = MirrorInstanceSpecModel(
         raw_spec=dict(model.raw_spec),
         enabled=_bool_from_form(form.get("enabled")),
@@ -621,6 +627,8 @@ async def _basic_auth(request: web.Request, handler: Any) -> web.StreamResponse:
     
     settings: UISettings = request.app["settings"]
     if request.path in _public_health_paths(settings):
+        return await handler(request)
+    if request.path.startswith("/internal/proxy/"):
         return await handler(request)
     if not settings.username:
         return await handler(request)

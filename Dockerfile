@@ -1,4 +1,4 @@
-FROM python:3.11-slim
+FROM python:3.14-slim
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1
@@ -21,7 +21,7 @@ ENV LANG=en_US.UTF-8 \
 RUN useradd -m -u 1000 steam
 
 RUN mkdir -p /opt/depotdownloader \
-    && curl -sSL https://github.com/SteamRE/DepotDownloader/releases/download/DepotDownloader_3.4.0/DepotDownloader-linux-x64.zip \
+    && curl --fail --silent --show-error --location https://github.com/SteamRE/DepotDownloader/releases/download/DepotDownloader_3.4.0/DepotDownloader-linux-x64.zip \
         -o /tmp/depotdownloader.zip \
     && unzip -o /tmp/depotdownloader.zip -d /opt/depotdownloader \
     && rm /tmp/depotdownloader.zip \

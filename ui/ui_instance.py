@@ -243,7 +243,7 @@ def _instance_summary(
         resource_snapshot = dict(component_resources.get(workload_id) or {})
         status_entry = dict(workload_status.get(workload_id) or {})
         pod_name = str(status_entry.get("podName") or "") or str(snapshot.get("podName") or "")
-        state = _component_state(snapshot, pod_name)
+        state = _component_state(snapshot, pod_name) if model.enabled else {"label": "Paused", "tone": "muted"}
         disk_capacity_bytes = _storage_capacity_bytes(normalized, workload_id)
         disk_requested_bytes = _storage_request_bytes(normalized, workload_id)
         disk_used_bytes = _trusted_persistent_disk_used_bytes(

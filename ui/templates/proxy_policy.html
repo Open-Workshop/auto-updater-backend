@@ -1,0 +1,17 @@
+<form class="proxy-policy-form" action="$action" method="post" data-async="true">
+<input type="hidden" name="original_name" value="$name_hidden"><input type="hidden" name="policy_version" value="$policy_version">
+<section class="panel-section"><h2 class="section-title">Connection</h2><div class="field-grid">
+<label>Name<input name="name" value="$name" required pattern="[a-z0-9][a-z0-9-]{0,62}" $name_readonly></label>
+<label>Protocol<select name="protocol">$protocols</select></label>
+<label>Host / Port<input name="address" placeholder="example.org:1080" value="$address" required></label>
+<label class="toggle"><input type="checkbox" name="enabled" $enabled> Enabled</label>
+<label>Username<input name="username" value="$username" autocomplete="off"></label>
+<label>Password<input type="password" name="password" placeholder="$password_placeholder" autocomplete="new-password"></label>
+</div></section>
+<section class="panel-section"><h2 class="section-title">Access and concurrency</h2><div class="field-grid"><label>Total active slots<input name="limit" type="number" min="1" required value="$limit"></label><label>Default grouping<input readonly value="Auto · By scrape source"></label><label>Concurrency between groups<select name="mode"><option value="shared" $shared>Shared slots</option><option value="exclusive" $exclusive>Only one group at a time</option></select></label></div>
+<div class="workload-heading grant-header"><h2>Allowed workloads</h2><button class="button secondary" type="button" data-add-grant>＋ Add workload</button></div>
+<div class="table-wrap"><table class="ops-table compact-table"><thead><tr><th>Instance / Workload</th><th>Group assignment</th><th>Max slots</th><th>Access</th></tr></thead><tbody data-grant-rows>$grant_rows</tbody></table></div>
+<template data-grant-template>$new_grant</template>
+<p class="cell-subtle">Automatic grouping shares one group across workloads of the same scrape source. Enter a manual group to override it.</p>
+</section><div class="page-actions settings-actions"><a class="button secondary" href="$cancel" data-cancel-proxy>Cancel</a><button type="submit">$save_label</button></div></form>
+$delete_html

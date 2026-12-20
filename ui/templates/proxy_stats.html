@@ -1,6 +1,6 @@
 <section class="page-top proxy-hero">
   <div class="proxy-hero-copy">
-    <div class="eyebrow">Proxy Control Room</div>
+
     <h1>$title</h1>
     <div class="subtitle">$subtitle</div>
     <div class="hero-note">$hero_note</div>
@@ -12,19 +12,12 @@
         $window_options_html
       </select>
     </label>
-    <a class="button secondary" href="$dashboard_url">Back to dashboard</a>
+    <a class="button secondary" href="$dashboard_url">Proxy catalog</a>
   </div>
 </section>
 
 <section class="metrics-grid proxy-summary-grid" id="proxy-metrics">
   $metrics_html
-</section>
-
-<section class="panel-section proxy-anomaly-panel">
-  <div class="section-title">Top anomalies</div>
-  <div class="proxy-anomaly-strip" id="proxy-anomalies">
-    $top_anomalies_html
-  </div>
 </section>
 
 <section class="panel-section proxy-analytics">
@@ -40,9 +33,28 @@
     </div>
     <div class="toolbar-right">
       <div class="toolbar-note" id="proxy-sync-state">$toolbar_note</div>
-      <button type="button" class="button secondary" id="proxy-refresh">Refresh now</button>
+      <button type="button" id="proxy-refresh" hidden>Refresh now</button>
     </div>
   </div>
+</section>
+<section class="panel-section">
+  <div class="section-title">Proxy endpoints</div>
+  <div class="table-wrap">
+    <table class="ops-table compact-table">
+      <thead><tr><th>Endpoint</th><th>Status</th><th>Pods</th><th>Success</th><th>Failures</th><th>Avg latency</th><th>Top error</th><th></th></tr></thead>
+      <tbody id="proxy-board">$proxy_board_html</tbody>
+    </table>
+  </div>
+</section>
+
+<section class="panel-section proxy-anomaly-panel">
+  <div class="section-title">Top anomalies</div>
+  <div class="proxy-anomaly-strip" id="proxy-anomalies">
+    $top_anomalies_html
+  </div>
+</section>
+
+<section class="panel-section proxy-analytics">
   <div class="proxy-chart-grid">
     <section class="proxy-chart-card proxy-donut-card">
       <div class="section-title">Outcome mix</div>
@@ -54,10 +66,7 @@
             <span id="proxy-chart-success-rate">$chart_success_rate</span>
           </div>
         </div>
-        <div class="proxy-chart-meta">
-          <div class="chart-meta-title">Read this first</div>
-          <div class="chart-meta-copy">Broken and degraded proxies rise in the board below. Tap a card to open pod-level detail.</div>
-        </div>
+
       </div>
     </section>
     <section class="proxy-chart-card proxy-legend-card">
@@ -66,13 +75,6 @@
         $chart_legend_html
       </div>
     </section>
-  </div>
-</section>
-
-<section class="panel-section">
-  <div class="section-title">Ranked proxy board</div>
-  <div class="proxy-board" id="proxy-board">
-    $proxy_board_html
   </div>
 </section>
 

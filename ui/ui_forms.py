@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import re
 from typing import Any
 
 from core.instance_schema import (
@@ -237,33 +238,6 @@ def _render_config_field(field: Any, value: Any, error: str = "") -> str:
     )
 
 
-def _render_secret_field(spec: Any, value: Any, error: str = "") -> str:
-    name = str(getattr(spec, "form_field", "") or "")
-    label = str(getattr(spec, "label", name) or name)
-    hint = str(getattr(spec, "hint", "") or "")
-    input_type = str(getattr(spec, "input_type", "textarea") or "textarea")
-    required = bool(getattr(spec, "required", False))
-    if input_type == "textarea":
-        return _render_textarea_input(
-            name=name,
-            label=label,
-            value=value,
-            error=error,
-            hint=hint,
-            required=required,
-            rows=4,
-        )
-    return _render_text_input(
-        name=name,
-        label=label,
-        value=value,
-        error=error,
-        hint=hint,
-        input_type="text",
-        required=required,
-    )
-
-
 def _render_storage_field(workload: Any, value: Any, error: str = "") -> str:
     name = str(getattr(workload, "storage_form_field", "") or "")
     label = str(getattr(workload, "storage_label", "") or name)
@@ -314,6 +288,7 @@ def _editor_context(
     form_data: dict[str, Any] | None = None,
     errors: dict[str, str] | None = None,
     sync_patch_value: str = "",
+    parser_type: str = "",
 ) -> dict[str, Any]:
     errors = errors or {}
     if instance is None:
@@ -337,7 +312,7 @@ def _editor_context(
             existing_password = ""
         secret_values = {}
         normalized["metadata"]["name"] = name
-    rendered_parser_type = model.parser_type
+    rendered_parser_type = parser_type or model.parser_type
     if form_data is not None:
         candidate_parser_type = str(form_data.get("parser_type") or rendered_parser_type).strip()
         if candidate_parser_type:
@@ -407,18 +382,6 @@ def _editor_context(
     }
 
 
-def _has_expert_errors(contract: Any, errors: dict[str, str]) -> bool:
-    if not errors:
-        return False
-    expert_fields = {
-        field.form_field
-        for field in contract.config_fields
-        if field.form_field and field.ui_section in {"advanced", "toggle"}
-    }
-    expert_fields.add("sync_json_patch")
-    return any(field_name in expert_fields for field_name in errors)
-
-
 def _build_sync_spec(base_sync: dict[str, Any], form: dict[str, Any]) -> dict[str, Any]:
     raw_patch = _parse_sync_json(str(form.get("sync_json_patch") or form.get("sync_json") or "{}"))
     return build_sync_spec_from_form(base_sync, form, raw_patch)
@@ -437,6 +400,8 @@ def _validation_errors(
     errors: dict[str, str] = {}
     if not name:
         errors["name"] = "Instance name is required"
+    elif not re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,40}[a-z0-9])?", name):
+        errors["name"] = "Use lowercase letters, digits and hyphens (up to 42 characters)"
     if not login:
         errors["ow_login"] = "Open Workshop login is required"
     if not password and not existing_password:
@@ -499,13 +464,6 @@ def _settings_form(
             error=errors.get("name", ""),
             required=True,
         ),
-        _render_toggle_input(
-            name="enabled",
-            label="Enabled",
-            value=values["enabled"],
-            error=errors.get("enabled", ""),
-            hint="Disabled instances stay visible but will not sync.",
-        ),
         _render_text_input(
             name="parser_type",
             label="Parser type",
@@ -521,6 +479,14 @@ def _settings_form(
         basic_fields.append(
             _render_config_field(field, values.get(field.form_field, ""), errors.get(field.form_field, ""))
         )
+
+    operation = _panel_section("Operation", _render_toggle_input(
+            name="enabled",
+            label="Enabled after creation" if context["is_new"] else "Enabled",
+            value=values["enabled"],
+            error=errors.get("enabled", ""),
+            hint="Disabled instances stay visible but will not sync.",
+        ))
 
     connectivity_fields = [
         _render_text_input(
@@ -539,10 +505,7 @@ def _settings_form(
             hint="Leave empty to keep the current password.",
         ),
     ]
-    for spec in contract.secret_specs:
-        connectivity_fields.append(
-            _render_secret_field(spec, values.get(spec.form_field, ""), errors.get(spec.form_field, ""))
-        )
+    connectivity_fields.append(f'<div class="field-hint">Proxy access is assigned in <a href="{_escape(_url(settings, "/proxies"))}">Proxies</a>.</div>')
 
     workload_cards: list[str] = []
     for workload in contract.workloads:
@@ -579,18 +542,7 @@ def _settings_form(
         for field in contract.config_fields_in_section("toggle")
         if field.form_field
     ]
-    expert_body = []
-    if advanced_fields:
-        expert_body.append(
-            "<div class='section-title'>Structured runtime tuning</div>"
-            + _field_grid(advanced_fields)
-        )
-    if toggle_fields:
-        expert_body.append(
-            "<div class='section-title'>Feature toggles</div>"
-            + _toggle_grid(toggle_fields)
-        )
-    expert_body.append(
+    raw_body = (
         "<div class='section-title'>Raw sync JSON merge</div>"
         + _render_textarea_input(
             name="sync_json_patch",
@@ -602,19 +554,19 @@ def _settings_form(
         )
     )
 
-    sections_html = "".join(
-        [
-            _panel_section("Basics", _field_grid(basic_fields)),
-            _panel_section("Connectivity", _field_grid(connectivity_fields)),
-            _panel_section("Workloads", workloads_body),
-            _panel_section(
-                "Expert mode",
-                "<div class='expert-body'>" + "".join(expert_body) + "</div>",
-                open_attr=" open" if _has_expert_errors(contract, errors) else "",
-                details=True,
-            ),
-        ]
-    )
+    sections = [("general", "Identity & source" if context["is_new"] else "General", _field_grid(basic_fields) + operation),
+                ("connectivity", "Credentials" if context["is_new"] else "Connectivity", _field_grid(connectivity_fields)),
+                ("workloads", "Workloads", workloads_body)]
+    runtime = _field_grid(advanced_fields)
+    features = _toggle_grid(toggle_fields)
+    if context["is_new"]:
+        sections.append(("review", "Review & create", '<div data-review></div><details><summary>Runtime tuning</summary>' + runtime + '</details><details><summary>Feature toggles</summary>' + features + '</details><details><summary>Raw JSON</summary>' + raw_body + '</details>'))
+    else:
+        sections.extend([("runtime", "Runtime tuning", runtime), ("features", "Feature toggles", features), ("raw", "Raw JSON", raw_body), ("danger", "Danger zone", '<p>Deleting an instance also deletes its persistent data and managed credentials.</p><button type="button" class="button warn" data-delete-instance>Delete instance…</button>')])
+    sections_html = "".join(f'<section class="configuration-section" data-form-panel="{key}"><h2 class="section-title">{_escape(label)}</h2>{body}</section>' for key,label,body in sections)
+    nav_html = "".join(f'<button type="button" class="settings-nav-item" data-form-step="{key}">{f"<span>{index+1}</span>" if context["is_new"] else ""}{_escape(label)}</button>' for index,(key,label,_) in enumerate(sections))
+    delete_url = _url(settings, f"/instances/{values['name']}/delete")
+    extra_actions = "" if context["is_new"] else f'<form class="delete-instance-form" method="post" action="{_escape(delete_url)}" data-async="true" data-confirm="Delete {_escape(values["name"])}? This removes its stored data." hidden><button type="submit">Delete instance</button></form>'
     return render_template(
         "settings_form.html",
         shell_class="settings-shell embedded" if embedded else "settings-shell",
@@ -626,6 +578,12 @@ def _settings_form(
         original_name=_escape(values["original_name"]),
         return_path=_escape(values["return_path"]),
         sections_html=sections_html,
+        nav_html=nav_html,
+        nav_title="Setup" if context["is_new"] else "Configuration",
+        wizard="true" if context["is_new"] else "false",
+        save_label="Create instance" if context["is_new"] else "Save changes",
+        extra_actions=extra_actions,
+        form_js_href=_escape(_url(settings, "/assets/settings.js")),
         back_url=_escape(_url(settings, return_path)),
         back_label=_escape("Back to dashboard" if context["is_new"] else "Cancel"),
     )

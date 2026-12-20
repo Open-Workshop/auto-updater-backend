@@ -30,6 +30,7 @@ from steam.steam_mod import (
 from sync.syncer import ensure_game, sync_mods
 from core.telemetry import init_telemetry, shutdown_telemetry, start_span
 from core.proxy_stats import parse_proxy_window_spec, snapshot_proxy_detail, snapshot_proxy_stats
+from core.proxy_catalog import allocator
 from core.utils import ensure_dir, set_download_request_policy
 
 _CLIENT_REINIT_FIELDS = {
@@ -334,27 +335,18 @@ class ParserRuntime:
             or parser.get("proxyPoolSecretRef")
             or ""
         ).strip()
-        proxy_pool_value = ""
-        if parser_proxy_secret:
-            proxy_pool_value = read_secret_value(
-                self.cfg.instance_namespace,
-                parser_proxy_secret,
-                "proxyPool",
-            )
+        def mounted_secret(ref: str, key: str, directory: str) -> str:
+            if os.environ.get("OW_PROXY_BROKER_URL"):
+                return (Path("/var/run/ow") / directory / key).read_text(encoding="utf-8")
+            return read_secret_value(self.cfg.instance_namespace, ref, key)
+
+        proxy_pool_value = mounted_secret(parser_proxy_secret, "proxyPool", "proxies") if parser_proxy_secret else ""
         source_values = parser_cfg or source
         candidate_cfg = replace(
             self.cfg,
             api_base=str(sync_cfg["api_base"]),
-            login_name=read_secret_value(
-                self.cfg.instance_namespace,
-                credentials_secret,
-                "login",
-            ),
-            password=read_secret_value(
-                self.cfg.instance_namespace,
-                credentials_secret,
-                "password",
-            ),
+            login_name=mounted_secret(credentials_secret, "login", "credentials"),
+            password=mounted_secret(credentials_secret, "password", "credentials"),
             steam_app_id=int(source_values.get("steamAppId") or 0),
             game_id=int(source_values.get("owGameId") or 0),
             page_size=int(sync_cfg["page_size"]),
@@ -675,6 +667,7 @@ def run_parser() -> int:
         shutdown_telemetry()
         return 2
     runtime = ParserRuntime(cfg, adapter)
+    allocator.initialize()
     code = runtime.bootstrap()
     if code != 0:
         shutdown_telemetry()

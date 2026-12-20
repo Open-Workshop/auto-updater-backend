@@ -13,11 +13,13 @@ from typing import List, Tuple
 from urllib.parse import parse_qs, unquote, urlparse
 
 import aiohttp
+import requests
 from aiohttp_socks import ProxyConnector
 from aiohttp_socks._errors import ProxyConnectionError, ProxyError, ProxyTimeoutError
-from selectolax.parser import HTMLParser
+from selectolax.lexbor import LexborHTMLParser as HTMLParser
 
 from ow.bbcode import html_to_bbcode
+from core.proxy_catalog import allocator
 from core.proxy_stats import proxy_error_type, record_proxy_request
 from core.http_utils import ProxyPool, RetryPolicy, is_dns_error, mask_proxy, parse_proxy_url
 from core.utils import dedupe_images, ensure_dir, normalize_image_url, extension_from_headers
@@ -354,62 +356,66 @@ class SteamWorkshopClient:
             await self._throttle.wait()
             start = time.monotonic()
             try:
-                async with self._session_for_request(
-                    timeout_value,
-                    chosen_proxy,
-                    session,
-                ) as (active_session, request_proxy):
-                    async with active_session.get(
-                        url,
-                        headers={"User-Agent": "Mozilla/5.0"},
-                        proxy=request_proxy,
-                        timeout=timeout_value,
-                    ) as response:
-                        if response.status in self.policy.retry_statuses and attempt < attempts:
+                async with allocator.async_lease(chosen_proxy) as allocation:
+                    chosen_proxy = allocation.url
+                    last_proxy = chosen_proxy
+                    async with self._session_for_request(
+                        timeout_value,
+                        chosen_proxy,
+                        session,
+                    ) as (active_session, request_proxy):
+                        async with active_session.get(
+                            url,
+                            headers={"User-Agent": "Mozilla/5.0"},
+                            proxy=request_proxy,
+                            timeout=timeout_value,
+                        ) as response:
+                            if response.status in self.policy.retry_statuses and attempt < attempts:
+                                if chosen_proxy:
+                                    record_proxy_request(
+                                        proxy=chosen_proxy,
+                                        success=False,
+                                        elapsed_seconds=time.monotonic() - start,
+                                        error_type=proxy_error_type(status_code=response.status),
+                                    )
+                                retry_after = response.headers.get("retry-after")
+                                if retry_after:
+                                    try:
+                                        await asyncio.sleep(float(retry_after))
+                                    except ValueError:
+                                        pass
+                                await self._sleep_backoff(
+                                    attempt,
+                                    RuntimeError(f"HTTP {response.status}"),
+                                    url=url,
+                                    proxy=chosen_proxy,
+                                )
+                                continue
+                            if response.status != 200:
+                                if chosen_proxy:
+                                    record_proxy_request(
+                                        proxy=chosen_proxy,
+                                        success=False,
+                                        elapsed_seconds=time.monotonic() - start,
+                                        error_type=proxy_error_type(status_code=response.status),
+                                    )
+                                logging.warning(
+                                    "Steam page fetch failed for %s: HTTP %s",
+                                    item_id,
+                                    response.status,
+                                )
+                                return None
+                            html_text = await response.text()
                             if chosen_proxy:
                                 record_proxy_request(
                                     proxy=chosen_proxy,
-                                    success=False,
+                                    success=True,
                                     elapsed_seconds=time.monotonic() - start,
-                                    error_type=proxy_error_type(status_code=response.status),
                                 )
-                            retry_after = response.headers.get("retry-after")
-                            if retry_after:
-                                try:
-                                    await asyncio.sleep(float(retry_after))
-                                except ValueError:
-                                    pass
-                            await self._sleep_backoff(
-                                attempt,
-                                RuntimeError(f"HTTP {response.status}"),
-                                url=url,
-                                proxy=chosen_proxy,
-                            )
-                            continue
-                        if response.status != 200:
-                            if chosen_proxy:
-                                record_proxy_request(
-                                    proxy=chosen_proxy,
-                                    success=False,
-                                    elapsed_seconds=time.monotonic() - start,
-                                    error_type=proxy_error_type(status_code=response.status),
-                                )
-                            logging.warning(
-                                "Steam page fetch failed for %s: HTTP %s",
-                                item_id,
-                                response.status,
-                            )
-                            return None
-                        html_text = await response.text()
-                        if chosen_proxy:
-                            record_proxy_request(
-                                proxy=chosen_proxy,
-                                success=True,
-                                elapsed_seconds=time.monotonic() - start,
-                            )
-                        break
+                            break
             except (
                 aiohttp.ClientError,
+                requests.RequestException,
                 asyncio.TimeoutError,
                 asyncio.IncompleteReadError,
                 ProxyConnectionError,
@@ -544,82 +550,86 @@ class SteamWorkshopClient:
                         await self._throttle.wait()
                         start = time.monotonic()
                         try:
-                            async with self._session_for_request(
-                                timeout_value,
-                                chosen_proxy,
-                                session,
-                            ) as (active_session, request_proxy):
-                                async with active_session.get(
-                                    url,
-                                    headers={"User-Agent": "Mozilla/5.0"},
-                                    proxy=request_proxy,
-                                    timeout=timeout_value,
-                                ) as response:
-                                    if (
-                                        response.status in self.policy.retry_statuses
-                                        and attempt < attempts
-                                    ):
-                                        if chosen_proxy:
-                                            record_proxy_request(
-                                                proxy=chosen_proxy,
-                                                success=False,
-                                                elapsed_seconds=time.monotonic() - start,
-                                                error_type=proxy_error_type(
-                                                    status_code=response.status
-                                                ),
-                                            )
-                                        retry_after = response.headers.get("retry-after")
-                                        if retry_after:
-                                            try:
-                                                await asyncio.sleep(float(retry_after))
-                                            except ValueError:
-                                                pass
-                                        await self._sleep_backoff(
-                                            attempt,
-                                            RuntimeError(f"HTTP {response.status}"),
-                                            url=url,
-                                            proxy=chosen_proxy,
-                                        )
-                                        continue
-                                    if response.status != 200:
-                                        if chosen_proxy:
-                                            record_proxy_request(
-                                                proxy=chosen_proxy,
-                                                success=False,
-                                                elapsed_seconds=time.monotonic() - start,
-                                                error_type=proxy_error_type(
-                                                    status_code=response.status
-                                                ),
-                                            )
-                                        logging.warning(
-                                            "Steam image fetch failed for %s: HTTP %s",
-                                            url,
-                                            response.status,
-                                        )
-                                        return None
-                                    ext = extension_from_headers(response.headers) or ".bin"
-                                    path = dest_dir / f"{basename}{ext}"
-                                    temp_path = path.with_suffix(f"{path.suffix}.part")
-                                    digest = hashlib.sha256()
-                                    with temp_path.open("wb") as handle:
-                                        async for chunk in response.content.iter_chunked(
-                                            1024 * 1024
+                            async with allocator.async_lease(chosen_proxy, direct=_is_openworkshop_url(url)) as allocation:
+                                chosen_proxy = allocation.url
+                                last_proxy = chosen_proxy
+                                async with self._session_for_request(
+                                    timeout_value,
+                                    chosen_proxy,
+                                    session,
+                                ) as (active_session, request_proxy):
+                                    async with active_session.get(
+                                        url,
+                                        headers={"User-Agent": "Mozilla/5.0"},
+                                        proxy=request_proxy,
+                                        timeout=timeout_value,
+                                    ) as response:
+                                        if (
+                                            response.status in self.policy.retry_statuses
+                                            and attempt < attempts
                                         ):
-                                            if not chunk:
-                                                continue
-                                            handle.write(chunk)
-                                            digest.update(chunk)
-                                    temp_path.replace(path)
-                                    temp_path = None
-                                    if chosen_proxy:
-                                        record_proxy_request(
-                                            proxy=chosen_proxy,
-                                            success=True,
-                                            elapsed_seconds=time.monotonic() - start,
-                                        )
-                                    return (res_type, url, path, digest.hexdigest())
+                                            if chosen_proxy:
+                                                record_proxy_request(
+                                                    proxy=chosen_proxy,
+                                                    success=False,
+                                                    elapsed_seconds=time.monotonic() - start,
+                                                    error_type=proxy_error_type(
+                                                        status_code=response.status
+                                                    ),
+                                                )
+                                            retry_after = response.headers.get("retry-after")
+                                            if retry_after:
+                                                try:
+                                                    await asyncio.sleep(float(retry_after))
+                                                except ValueError:
+                                                    pass
+                                            await self._sleep_backoff(
+                                                attempt,
+                                                RuntimeError(f"HTTP {response.status}"),
+                                                url=url,
+                                                proxy=chosen_proxy,
+                                            )
+                                            continue
+                                        if response.status != 200:
+                                            if chosen_proxy:
+                                                record_proxy_request(
+                                                    proxy=chosen_proxy,
+                                                    success=False,
+                                                    elapsed_seconds=time.monotonic() - start,
+                                                    error_type=proxy_error_type(
+                                                        status_code=response.status
+                                                    ),
+                                                )
+                                            logging.warning(
+                                                "Steam image fetch failed for %s: HTTP %s",
+                                                url,
+                                                response.status,
+                                            )
+                                            return None
+                                        ext = extension_from_headers(response.headers) or ".bin"
+                                        path = dest_dir / f"{basename}{ext}"
+                                        temp_path = path.with_suffix(f"{path.suffix}.part")
+                                        digest = hashlib.sha256()
+                                        with temp_path.open("wb") as handle:
+                                            async for chunk in response.content.iter_chunked(
+                                                1024 * 1024
+                                            ):
+                                                if not chunk:
+                                                    continue
+                                                handle.write(chunk)
+                                                digest.update(chunk)
+                                        temp_path.replace(path)
+                                        temp_path = None
+                                        if chosen_proxy:
+                                            record_proxy_request(
+                                                proxy=chosen_proxy,
+                                                success=True,
+                                                elapsed_seconds=time.monotonic() - start,
+                                            )
+                                        return (res_type, url, path, digest.hexdigest())
                         except (
                             aiohttp.ClientError,
+                            requests.RequestException,
                             asyncio.TimeoutError,
                             asyncio.IncompleteReadError,
                             ProxyConnectionError,

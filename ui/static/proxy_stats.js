@@ -300,10 +300,10 @@
 
   function renderMetrics(summary) {
     metricsRoot.innerHTML = [
-      metricHtml("Broken proxies", formatCount(summary.brokenProxies), summary.brokenProxies ? "error" : "muted"),
-      metricHtml("Degraded proxies", formatCount(summary.degradedProxies), summary.degradedProxies ? "warning" : "muted"),
-      metricHtml("Healthy proxies", formatCount(summary.healthyProxies), summary.healthyProxies ? "healthy" : "muted"),
-      metricHtml("Pods with traffic", formatCount(summary.podsWithTraffic), "info"),
+      metricHtml("Healthy", formatCount(summary.healthyProxies), "healthy"),
+      metricHtml("Degraded", formatCount(summary.degradedProxies), "warning"),
+      metricHtml("Broken", formatCount(summary.brokenProxies), "error"),
+      metricHtml("Success rate", summary.totalCalls ? formatPercent(summary.successCalls / summary.totalCalls) : "n/a", summary.failureCalls ? "warning" : "healthy"),
       metricHtml("Avg latency", formatLatency(summary.averageResponseMs), "info"),
       metricHtml("RPS / RPM", `${formatRate(summary.requestsPerSecond)} / ${formatRate(summary.requestsPerMinute)}`, "muted"),
     ].join("");
@@ -337,7 +337,7 @@
     chartTotalNode.textContent = formatCount(total);
     chartSuccessRateNode.textContent = total > 0 ? `${formatPercent(summary.successCalls / total)} success` : "No proxy calls yet";
     if (!segments.length || total <= 0) {
-      chartNode.style.background = "radial-gradient(circle at center, rgba(255, 255, 255, 0.98), rgba(255, 255, 255, 0.82))";
+      chartNode.style.background = "var(--muted-soft)";
       legendRoot.innerHTML = "<div class=\"empty-state\">No proxy calls yet.</div>";
       return;
     }
@@ -469,51 +469,15 @@
   }
 
   function proxyCardHtml(proxy) {
-    const topError = proxy.stats.topError || { label: "", count: 0 };
-    const errorLabel = topError.label ? `${topError.label} × ${formatCount(topError.count)}` : "No error";
-    return `
-      <a class="proxy-board-card" href="${escapeHtml(detailUrlFor(proxy.proxyKey))}">
-        <div class="proxy-board-header">
-          <div class="proxy-board-title-wrap">
-            <code class="proxy-endpoint">${escapeHtml(proxy.proxyLabel)}</code>
-            <div class="cell-subtle">${formatCount(proxy.workingPodCount)} pods with success · ${formatCount(proxy.podCount)} pods seen</div>
-          </div>
-          <div class="proxy-board-status">
-            <span class="pill tone-${escapeHtml(proxy.statusTone)}">${escapeHtml(proxy.statusLabel)}</span>
-            <span class="proxy-board-error">${escapeHtml(errorLabel)}</span>
-          </div>
-        </div>
-        <div class="proxy-board-grid">
-          <div class="proxy-board-cell">
-            <span class="meta-label">Coverage</span>
-            <strong>${formatCount(proxy.workingPodCount)} / ${formatCount(proxy.podCount)}</strong>
-            <span class="cell-subtle">${formatCount(proxy.sourceCount)} source pods</span>
-          </div>
-          <div class="proxy-board-cell">
-            <span class="meta-label">Success</span>
-            <strong>${formatCount(proxy.stats.successCalls)}</strong>
-            <span class="cell-subtle">${formatCount(proxy.stats.totalCalls)} total calls</span>
-          </div>
-          <div class="proxy-board-cell">
-            <span class="meta-label">Failures</span>
-            <strong>${formatCount(proxy.stats.failureCalls)}</strong>
-            <span class="cell-subtle">${formatPercent(proxy.stats.failureRate)} failure rate</span>
-          </div>
-          <div class="proxy-board-cell">
-            <span class="meta-label">Avg latency</span>
-            <strong>${escapeHtml(formatLatency(proxy.stats.averageResponseMs))}</strong>
-            <span class="cell-subtle">${escapeHtml(`${formatRate(proxy.stats.requestsPerSecond)} / ${formatRate(proxy.stats.requestsPerMinute)}`)} rps / rpm</span>
-          </div>
-        </div>
-      </a>
-    `;
+    const stats = proxy.stats;
+    return `<tr><td><a href="${escapeHtml(detailUrlFor(proxy.proxyKey))}" class="row-link">${escapeHtml(proxy.proxyLabel)}</a></td><td><span class="pill tone-${escapeHtml(proxy.statusTone)}">${escapeHtml(proxy.statusLabel)}</span></td><td>${formatCount(proxy.workingPodCount)} / ${formatCount(proxy.podCount)}</td><td class="metric-healthy">${formatCount(stats.successCalls)}</td><td>${formatCount(stats.failureCalls)} · ${formatPercent(stats.failureRate)}</td><td>${escapeHtml(formatLatency(stats.averageResponseMs))}</td><td>${escapeHtml(stats.topError?.label || '—')}</td><td><a class="button secondary" href="${escapeHtml(detailUrlFor(proxy.proxyKey))}">›</a></td></tr>`;
   }
 
   function renderAnomalies() {
     const filtered = sortProxies(
       payload.proxies.filter((proxy) => matchesFilter(proxy) && matchesSearch(proxy)),
       "bad_first",
-    ).slice(0, 3);
+    ).filter(proxy => proxy.stats.failureCalls > 0).slice(0, 1);
     anomaliesRoot.innerHTML = filtered.length
       ? filtered.map(proxyAnomalyHtml).join("")
       : "<div class=\"empty-state\">No proxy anomalies match the current filters.</div>";
@@ -526,7 +490,7 @@
     );
     boardRoot.innerHTML = filtered.length
       ? filtered.map(proxyCardHtml).join("")
-      : "<div class=\"empty-state\">No proxies match the current filters.</div>";
+      : '<tr><td colspan="8" class="empty-state">No proxies match the current filters.</td></tr>';
   }
 
   function updateSyncState() {
@@ -535,7 +499,7 @@
       syncState.textContent = `Waiting for proxy telemetry · window ${payload.window.label || selectedWindow} · updated ${updatedAt}`;
       return;
     }
-    syncState.textContent = `${formatCount(payload.summary.podsWithSuccess)} pods reported successful proxy calls · ${payload.sources.responded} / ${payload.sources.total} parser pods responded · window ${payload.window.label || selectedWindow} · updated ${updatedAt}`;
+    syncState.textContent = `${formatCount(payload.summary.podsWithSuccess)} pods reported successful proxy calls · ${payload.sources.responded} / ${payload.sources.total} workload pods responded · window ${payload.window.label || selectedWindow} · updated ${updatedAt}`;
   }
 
   function renderAll() {

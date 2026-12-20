@@ -1,29 +1,19 @@
-<section class="metrics-grid">
-  $health_metric
-  $sync_metric
-  $last_sync_metric
-  $enabled_metric
+<section class="metrics-grid overview-metrics">
+  $health_metric$sync_metric$last_sync_metric$enabled_metric
 </section>
 $error_block
-<section class="detail-grid">
-  <section class="panel-section">
-    <div class="section-title">Instance</div>
+<div class="overview-layout">
+  <section class="panel-section instance-properties">
+    <h2 class="section-title">Instance</h2>
     <div class="meta-grid">
       <div><span class="meta-label">Phase</span><strong>$phase</strong></div>
-      <div><span class="meta-label">Parser</span><strong>$parser_label</strong></div>
-      <div><span class="meta-label">Parser type</span><strong>$parser_type</strong></div>
+      <div><span class="meta-label">Parser type</span><strong>$parser_label</strong></div>
       $overview_pairs_html
+      <div><span class="meta-label">Enabled</span><strong>$enabled_label</strong></div>
     </div>
+    <a class="button secondary" href="$settings_url">Edit settings</a>
   </section>
-  $workloads_html
-  <section class="panel-section">
-    <div class="section-title">Quick actions</div>
-    <div class="inline-actions">
-      $actions_html
-    </div>
-  </section>
-</section>
-<details class="panel-section">
-  <summary>Conditions</summary>
-  <pre>$conditions_json</pre>
-</details>
+  <section class="panel-section"><h2 class="section-title">Workloads</h2><div class="overview-workloads">$workloads_html</div></section>
+  <section class="panel-section overview-usage"><h2 class="section-title">Resource usage</h2>$usage_html</section>
+  <section class="panel-section overview-conditions"><h2 class="section-title">Conditions</h2>$conditions_html</section>
+</div>

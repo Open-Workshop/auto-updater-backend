@@ -10,7 +10,7 @@ from typing import Any
 import requests
 
 from core.proxy_stats import format_proxy_window_label, parse_proxy_window_spec
-from kube.mirror_instance import parser_service_url
+from kube.mirror_instance import parser_service_url, runner_service_url
 from ui.ui_common import UISettings
 from ui.ui_instance import _load_instance_summaries
 
@@ -243,9 +243,10 @@ def _fetch_proxy_snapshot(
 ) -> dict[str, Any]:
     name = str(summary.get("name") or "")
     parser_type = str(summary.get("parserType") or "")
-    parser_info = dict(summary.get("parser") or {})
-    pod_name = str(parser_info.get("podName") or "")
-    url = parser_service_url(name, settings.namespace, parser_type).rstrip("/") + "/api/v1/proxy-stats"
+    is_runner = summary.get("proxyWorkload") == "runner"
+    workload_info = dict(summary.get("runner" if is_runner else "parser") or {})
+    pod_name = str(workload_info.get("podName") or "")
+    url = (runner_service_url if is_runner else parser_service_url)(name, settings.namespace, parser_type).rstrip("/") + "/api/v1/proxy-stats"
     try:
         response = requests.get(
             url,
@@ -314,9 +315,10 @@ def _fetch_proxy_detail_snapshot(
 ) -> dict[str, Any]:
     name = str(summary.get("name") or "")
     parser_type = str(summary.get("parserType") or "")
-    parser_info = dict(summary.get("parser") or {})
-    pod_name = str(parser_info.get("podName") or "")
-    url = parser_service_url(name, settings.namespace, parser_type).rstrip("/") + "/api/v1/proxy-stats/detail"
+    is_runner = summary.get("proxyWorkload") == "runner"
+    workload_info = dict(summary.get("runner" if is_runner else "parser") or {})
+    pod_name = str(workload_info.get("podName") or "")
+    url = (runner_service_url if is_runner else parser_service_url)(name, settings.namespace, parser_type).rstrip("/") + "/api/v1/proxy-stats/detail"
     try:
         response = requests.get(
             url,
@@ -726,7 +728,8 @@ def _load_proxy_statistics(
     *,
     window_spec: str | None = None,
 ) -> dict[str, Any]:
-    summaries = _load_instance_summaries(settings)
+    instances = [item for item in _load_instance_summaries(settings) if item.get("enabled", True)]
+    summaries = [*instances, *[dict(item, proxyWorkload="runner") for item in instances if item.get("runner",{}).get("podName") and item.get("parserType") != "factorio"]]
     selected_window_seconds, selected_window_label = parse_proxy_window_spec(window_spec)
     items: list[dict[str, Any]] = []
     if summaries:
@@ -777,7 +780,8 @@ def _load_proxy_detail(
     proxy_key: str,
     window_spec: str | None = None,
 ) -> dict[str, Any]:
-    summaries = _load_instance_summaries(settings)
+    instances = [item for item in _load_instance_summaries(settings) if item.get("enabled", True)]
+    summaries = [*instances, *[dict(item, proxyWorkload="runner") for item in instances if item.get("runner",{}).get("podName") and item.get("parserType") != "factorio"]]
     selected_window_seconds, selected_window_label = parse_proxy_window_spec(window_spec)
     items: list[dict[str, Any]] = []
     if summaries:

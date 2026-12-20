@@ -5,7 +5,7 @@ image:
 
 singboxImage:
   repository: ghcr.io/sagernet/sing-box
-  tag: latest
+  tag: v1.14.10
   pullPolicy: IfNotPresent
 
 operator:

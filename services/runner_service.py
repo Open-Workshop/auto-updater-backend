@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import json
 import os
 import shutil
 from pathlib import Path
@@ -9,6 +10,29 @@ from aiohttp import web
 
 from core.instance_schema import default_parser_type, get_parser_contract
 from steam.depot_downloader import download_mod_archive
+from core.proxy_catalog import allocator
+import requests
+from core.proxy_stats import record_proxy_request, snapshot_proxy_stats, snapshot_proxy_detail, parse_proxy_window_spec
+import threading
+import time
+
+_download_lock = threading.Lock()
+
+
+def _download_with_proxy(app_id: int, workshop_id: int, archive_path: Path):
+    # One runner uses one TUN route at a time. Hold the allocation even if its
+    # HTTP client disconnects while DepotDownloader is still working.
+    allowed = json.loads(os.environ.get("OW_RUNNER_PROXY_CONFIG", "{}"))
+    with _download_lock, allocator.lease(allowed=allowed) as allocation:
+        if allocation.name:
+            response = requests.put("http://127.0.0.1:9090/proxies/proxy", json={"name":f"managed-{allocation.name}"}, timeout=5)
+            response.raise_for_status()
+        started = time.monotonic()
+        result = download_mod_archive(_depotdownloader_path(), _steam_root(), app_id, workshop_id, archive_path, None)
+        if allocation.url:
+            record_proxy_request(proxy=allocation.url, success=result.ok, elapsed_seconds=time.monotonic()-started,
+                                 error_type=None if result.ok else "DownloadFailed")
+        return result
 
 
 def _runner_host() -> str:
@@ -86,6 +110,19 @@ async def _healthz(_: web.Request) -> web.Response:
     return web.json_response({"status": "ok"})
 
 
+async def _proxy_stats(request: web.Request) -> web.Response:
+    seconds, label = parse_proxy_window_spec(request.query.get("window"))
+    proxy = request.query.get("proxy", "")
+    if proxy:
+        detail = snapshot_proxy_detail(proxy=proxy, window_seconds=seconds)
+    else:
+        stats = snapshot_proxy_stats(window_seconds=seconds)
+        detail = {"stats": {k: v for k, v in stats.items() if k != "proxies"}, "proxies": stats.get("proxies", [])}
+    return web.json_response({**detail, "windowSeconds": seconds, "windowLabel": label,
+                              "podName": os.environ.get("HOSTNAME", ""),
+                              "proxyConfigured": bool(os.environ.get("OW_RUNNER_PROXY_CONFIG", ""))})
+
+
 async def _archive(request: web.Request) -> web.StreamResponse:
     payload = await request.json()
     app_id = int(payload.get("appId") or 0)
@@ -96,17 +133,11 @@ async def _archive(request: web.Request) -> web.StreamResponse:
             status=400,
         )
     archive_path = _steam_root() / "archives" / f"{app_id}-{workshop_id}.zip"
-    result = await request.app["loop"].run_in_executor(
-        None,
-        lambda: download_mod_archive(
-            _depotdownloader_path(),
-            _steam_root(),
-            app_id,
-            workshop_id,
-            archive_path,
-            None,
-        ),
-    )
+    try:
+        result = await request.app["loop"].run_in_executor(None, lambda: _download_with_proxy(app_id, workshop_id, archive_path))
+    except (requests.RequestException, TimeoutError):
+        logging.exception("Managed runner proxy is unavailable")
+        return web.json_response({"reason":"Runner proxy is unavailable", "retryable":True}, status=503)
     if not result.ok or result.archive_path is None:
         return web.json_response(
             {
@@ -151,6 +182,8 @@ def _create_app() -> web.Application:
     app = web.Application()
     app["loop"] = None
     app.router.add_get("/healthz", _healthz)
+    app.router.add_get("/api/v1/proxy-stats", _proxy_stats)
+    app.router.add_get("/api/v1/proxy-stats/detail", _proxy_stats)
     app.router.add_post("/api/v1/archive", _archive)
     app.router.add_post("/api/v1/archive/done", _archive_done)
 
@@ -248,6 +281,7 @@ def run_runner() -> int:
             parser_type,
         )
         return 2
+    allocator.initialize()
     _cleanup_old_archives()
     app = _create_app()
     web.run_app(app, host=_runner_host(), port=_runner_port())

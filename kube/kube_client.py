@@ -95,6 +95,9 @@ def delete_instance(namespace: str, name: str) -> None:
         if exc.status != 404:
             raise
 
+    from core.proxy_catalog import ProxyCatalog
+    ProxyCatalog(namespace).remove_instance(name)
+
 
 def merge_instance_status(namespace: str, name: str, patch_fields: dict[str, Any]) -> dict[str, Any]:
     api = get_kube_clients().custom

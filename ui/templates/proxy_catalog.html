@@ -1,0 +1,11 @@
+<section class="page-top"><div><h1>Proxies</h1><p class="subtitle">Manage proxy objects, allowed workloads and concurrency.</p></div><div class="page-actions"><a class="button secondary" href="$health_url">Health</a><button type="button" data-open-proxy>＋ New proxy</button></div></section>
+<section class="metrics-grid overview-metrics">
+<section class="metric-card"><div class="metric-label">Proxies</div><div class="metric-value">$count</div></section>
+<section class="metric-card"><div class="metric-label">Enabled</div><div class="metric-value metric-healthy">$enabled</div></section>
+<section class="metric-card"><div class="metric-label">Active slots</div><div class="metric-value metric-info">$slots</div></section>
+<section class="metric-card"><div class="metric-label">Waiting</div><div class="metric-value metric-warning">$waiting</div></section>
+</section>
+<section class="panel-section"><h2 class="section-title">Proxy catalog</h2><input class="input catalog-search" id="proxy-catalog-search" placeholder="Search proxies" aria-label="Search proxies"><div class="table-wrap"><table class="ops-table compact-table"><thead><tr><th>Name / Endpoint</th><th>Status</th><th>Allowed workloads</th><th>Active / Limit</th><th>Policy</th><th>Actions</th></tr></thead><tbody id="catalog-rows">$rows</tbody></table></div></section>
+<section class="panel-section"><h2 class="section-title">Current allocations</h2><div class="table-wrap"><table class="ops-table compact-table"><thead><tr><th>Proxy</th><th>Instance</th><th>Workload</th><th>Active</th><th>Limit</th><th>Group</th></tr></thead><tbody>$allocation_rows</tbody></table></div></section>
+<dialog id="new-proxy-dialog"><div class="workload-heading"><h2>New proxy</h2><button class="button secondary" type="button" data-close-proxy aria-label="Close">×</button></div>$new_form</dialog>
+<script src="$js"></script>

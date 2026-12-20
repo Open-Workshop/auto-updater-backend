@@ -1,11 +1,10 @@
 <section class="page-top">
   <div>
-    <div class="eyebrow">Instance Control</div>
     <h1>$name</h1>
-    <div class="subtitle">Health: <span class="pill tone-$health_tone">$health</span> · Sync: <span class="pill tone-$sync_state_tone">$sync_state</span> · Last sync: $last_sync_label</div>
+    <div class="subtitle">$source_label</div>
+    <div class="inspector-status"><span class="pill tone-$health_tone">$health</span> <span class="pill tone-$sync_state_tone">$sync_state</span> <span class="cell-subtle">$last_sync_label</span></div>
   </div>
   <div class="page-actions">
-    <a class="button secondary" href="$dashboard_url">Back to dashboard</a>
     $actions_html
   </div>
 </section>

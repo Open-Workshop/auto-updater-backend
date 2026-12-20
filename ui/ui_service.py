@@ -9,6 +9,8 @@ from aiohttp import web
 from kube.kube_client import get_kube_clients
 from ui.ui_assets import STATIC_DIR
 from ui.ui_common import UISettings, load_ui_settings
+from ui.ui_proxy_catalog import proxies_page, proxy_policy_page, save_proxy, delete_proxy
+from ui.ui_proxy_broker import proxy_broker
 from ui.ui_handlers import (
     _basic_auth,
     dashboard,
@@ -57,6 +59,11 @@ def _create_app(settings: UISettings) -> web.Application:
     register("GET", "/healthz/workers", workers_healthz)
     register("GET", "/favicon.ico", favicon)
     register("GET", "/", dashboard)
+    app.router.add_post("/internal/proxy/{action}", proxy_broker)
+    register("GET", "/proxies", proxies_page)
+    register("POST", "/proxies/save", save_proxy)
+    register("GET", "/proxies/{name}", proxy_policy_page)
+    register("POST", "/proxies/{name}/delete", delete_proxy)
     register("GET", "/proxy-stats", proxy_stats_page)
     register("GET", "/proxy-stats/detail", proxy_stats_detail_page)
     register("GET", "/api/instances", instances_api)
@@ -82,7 +89,7 @@ def _create_app(settings: UISettings) -> web.Application:
 def run_ui() -> int:
     """Run the UI service."""
     logging.basicConfig(
-        level=logging.DEBUG,
+        level=logging.INFO,
         format="%(asctime)s %(levelname)s %(message)s",
         handlers=[logging.StreamHandler()],
     )

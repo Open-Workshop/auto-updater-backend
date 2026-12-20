@@ -1,12 +1,10 @@
 <section class="page-top">
   <div>
-    <div class="eyebrow">Operations Control Center</div>
     <h1>$title</h1>
     <div class="subtitle">$subtitle</div>
   </div>
   <div class="page-actions">
-    <a class="button secondary" href="$proxy_stats_url">Proxy health</a>
-    <a class="button" href="$new_instance_url">New instance</a>
+    <a class="button" href="$new_instance_url">＋ New instance</a>
   </div>
 </section>
 
@@ -14,7 +12,10 @@
   $metrics_html
 </section>
 
-<section class="panel-section">
+<div class="fleet-layout">
+<section class="panel-section fleet-browser">
+  <div class="section-title">Instances</div>
+  <div class="cell-subtle" id="instance-count"></div>
   <div class="toolbar">
     <div class="toolbar-left">
       <input id="instance-search" class="input search-input" type="search" placeholder="Search instances">
@@ -29,30 +30,29 @@
     </div>
     <div class="toolbar-right">
       <div class="toolbar-note" id="dashboard-sync-state">Auto-refresh every 10s</div>
-      <button type="button" class="button secondary" id="dashboard-refresh">Refresh now</button>
     </div>
   </div>
   <div class="table-wrap">
-    <table class="ops-table">
+    <table class="ops-table fleet-table">
       <thead>
         <tr>
           <th>Instance</th>
-          <th>Enabled</th>
           <th>Health</th>
-          <th>Sync state</th>
+          <th>Sync</th>
           <th>Last sync</th>
-          <th>Error summary</th>
-          <th>Workloads</th>
-          <th>Resources</th>
-          <th>Quick actions</th>
+          <th>CPU / RAM</th>
+          <th>Actions</th>
         </tr>
       </thead>
       <tbody id="instance-table-body">
-        $rows_html
+        <tr><td colspan="6"><div class="empty-state">Loading instances…</div></td></tr>
       </tbody>
     </table>
   </div>
+  <div class="fleet-footer" id="fleet-footer"></div>
 </section>
+<section class="panel-section fleet-inspector" id="fleet-inspector" aria-label="Selected instance"></section>
+</div>
 
 <script id="dashboard-payload" type="application/json">$dashboard_payload_json</script>
 <script id="dashboard-config" type="application/json">$dashboard_config_json</script>

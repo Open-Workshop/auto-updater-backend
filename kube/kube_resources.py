@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from urllib.parse import unquote
 from typing import Any
 
 from core.instance_schema import (
@@ -10,6 +11,7 @@ from core.instance_schema import (
 )
 from core.parser_registry import parser_workload_id
 from core.http_utils import ParsedProxy, parse_proxy_url
+from core.proxy_catalog import proxy_fingerprint
 from kube.mirror_instance import (
     common_labels,
     from_instance_dict,
@@ -70,12 +72,12 @@ def _common_workload_env(instance: dict[str, Any], workload_id: str) -> list[dic
     namespace = instance_namespace(normalized)
     model = from_instance_dict(normalized)
     env = [
-        _secret_env("OW_LOGIN", model.credentials_secret_ref, "login"),
-        _secret_env("OW_PASSWORD", model.credentials_secret_ref, "password"),
         _env("OW_PARSER_TYPE", model.parser_type),
         _env("OW_WORKLOAD_ID", workload_id),
         _env("OW_INSTANCE_NAME", name),
         _env("OW_INSTANCE_NAMESPACE", namespace),
+        _env("OW_PROXY_BROKER_URL", f"http://auto-updater-ui.{namespace}.svc.cluster.local:8080/internal/proxy"),
+        {"name": "OW_POD_UID", "valueFrom": {"fieldRef": {"fieldPath": "metadata.uid"}}},
         _env("OW_ADMIN_HOST", "0.0.0.0"),
         _env("OW_ADMIN_PORT", "8080"),
     ]
@@ -94,6 +96,8 @@ def build_parser_env(instance: dict[str, Any]) -> list[dict[str, Any]]:
     env = _common_workload_env(normalized, parser_workload_id_value)
     env.extend(
         [
+            _secret_env("OW_LOGIN", model.credentials_secret_ref, "login"),
+            _secret_env("OW_PASSWORD", model.credentials_secret_ref, "password"),
             _env("OW_MIRROR_DIR", "/data/mirror"),
             _env("STEAM_ROOT", "/data/steam"),
             _env("OW_STEAM_PROXY_SCOPE", "mod_pages" if parser_proxy_secret else "none"),
@@ -213,10 +217,12 @@ def _proxy_outbound(proxy: ParsedProxy) -> dict[str, Any]:
         outbound["version"] = "5"
     else:
         outbound["type"] = "http"
+        if proxy.scheme == "https":
+            outbound["tls"] = {"enabled": True, "server_name": proxy.host}
     if proxy.username:
-        outbound["username"] = proxy.username
+        outbound["username"] = unquote(proxy.username)
     if proxy.password:
-        outbound["password"] = proxy.password
+        outbound["password"] = unquote(proxy.password)
     return outbound
 
 
@@ -237,6 +243,7 @@ def render_singbox_config(proxy_url: str, proxy_type: str) -> str:
                 "address": ["172.19.0.1/30"],
                 "auto_route": True,
                 "strict_route": True,
+                "dns_mode": "disabled",
                 "stack": "system",
             }
         ],
@@ -247,9 +254,9 @@ def render_singbox_config(proxy_url: str, proxy_type: str) -> str:
         "route": {
             "auto_detect_interface": True,
             "rules": [
-                {"ip_is_private": True, "outbound": "direct"},
-                {"domain_suffix": [".svc.cluster.local"], "outbound": "direct"},
-                {"domain_suffix": [".cluster.local"], "outbound": "direct"},
+                {"ip_is_private": True, "action": "route", "outbound": "direct"},
+                {"domain_suffix": [".svc.cluster.local"], "action": "route", "outbound": "direct"},
+                {"domain_suffix": [".cluster.local"], "action": "route", "outbound": "direct"},
             ],
             "final": "proxy",
         },
@@ -260,6 +267,7 @@ def render_singbox_config(proxy_url: str, proxy_type: str) -> str:
 def build_runner_config_secret(
     instance: dict[str, Any],
     upstream_proxy_url: str,
+    managed_proxies: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     normalized = normalize_instance(instance)
     model = from_instance_dict(normalized)
@@ -273,6 +281,14 @@ def build_runner_config_secret(
     runner_config = dict(runner_workload.get("config") or {})
     runner_config_secret = runner_config_secret_name(name, model.parser_type)
     secret_component = f"{runner_workload_id}-config" if runner_workload_id else "runner-config"
+    if managed_proxies:
+        payload = json.loads(render_singbox_config(next(iter(managed_proxies.values())), ""))
+        payload["outbounds"] = [dict(_proxy_outbound(parse_proxy_url(url)), tag=f"managed-{key}") for key, url in sorted(managed_proxies.items())]
+        payload["outbounds"].extend([{"type":"direct", "tag":"direct"}, {"type":"selector", "tag":"proxy", "outbounds":[f"managed-{key}" for key in sorted(managed_proxies)], "interrupt_exist_connections": True}])
+        payload["experimental"] = {"clash_api": {"external_controller":"127.0.0.1:9090"}}
+        config_json = json.dumps(payload, sort_keys=True)
+    else:
+        config_json = render_singbox_config(upstream_proxy_url, str(runner_config.get("proxyType") or "socks5"))
     return {
         "apiVersion": "v1",
         "kind": "Secret",
@@ -284,10 +300,7 @@ def build_runner_config_secret(
         },
         "type": "Opaque",
         "stringData": {
-            "config.json": render_singbox_config(
-                upstream_proxy_url,
-                str(runner_config.get("proxyType") or "socks5"),
-            )
+            "config.json": config_json,
         },
     }
 
@@ -298,6 +311,8 @@ def build_workload_statefulset(
     app_image: str,
     singbox_image: str,
     runner_proxy_url: str = "",
+    managed_proxies: dict[str, str] | None = None,
+    runner_config_hash: str = "",
 ) -> dict[str, Any]:
     normalized = normalize_instance(instance)
     model = from_instance_dict(normalized)
@@ -328,12 +343,24 @@ def build_workload_statefulset(
                 "periodSeconds": 20,
             },
         }
+        container["volumeMounts"].append(
+            {"name": "credentials", "mountPath": "/var/run/ow/credentials", "readOnly": True}
+        )
+        volumes = [{"name": "credentials", "secret": {"secretName": model.credentials_secret_ref}}]
+        proxy_ref = model.parser_secret_refs.get("parserProxyPoolSecretRef")
+        if proxy_ref:
+            volumes.append({"name": "legacy-proxies", "secret": {"secretName": proxy_ref, "optional": True}})
+            container["volumeMounts"].append(
+                {"name": "legacy-proxies", "mountPath": "/var/run/ow/proxies", "readOnly": True}
+            )
         pod_spec: dict[str, Any] = {
             "serviceAccountName": PARSER_SERVICE_ACCOUNT_NAME,
+            "securityContext": {"fsGroup": 1000},
             "containers": [container],
+            "volumes": volumes,
         }
     elif workload.mode == "runner":
-        use_proxy = bool(runner_proxy_url)
+        use_proxy = bool(runner_proxy_url or managed_proxies)
         containers = [
             {
                 "name": workload.main_container_name,
@@ -356,10 +383,16 @@ def build_workload_statefulset(
             }
         ]
         pod_spec = {
+            "serviceAccountName": "auto-updater-runner",
             "securityContext": {"fsGroup": 1000},
             "containers": containers,
         }
         if use_proxy:
+            proxy_config = (
+                {key: proxy_fingerprint(url) for key, url in managed_proxies.items()}
+                if managed_proxies else {"__legacy__": ""}
+            )
+            containers[0]["env"].append(_env("OW_RUNNER_PROXY_CONFIG", json.dumps(proxy_config)))
             pod_spec["volumes"] = [
                 {
                     "name": "runner-config",
@@ -410,11 +443,11 @@ def build_workload_statefulset(
             "replicas": replicas,
             "persistentVolumeClaimRetentionPolicy": {
                 "whenDeleted": "Delete",
-                "whenScaled": "Delete",
+                "whenScaled": "Retain",
             },
             "selector": {"matchLabels": labels},
             "template": {
-                "metadata": {"labels": labels},
+                "metadata": {"labels": labels, **({"annotations":{"auto-updater.miskler.ru/runner-config-hash":runner_config_hash}} if runner_config_hash else {})},
                 "spec": pod_spec,
             },
             "volumeClaimTemplates": [

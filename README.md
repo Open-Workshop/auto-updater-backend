@@ -12,9 +12,8 @@
 Ключевые свойства:
 
 - управление идёт через `MirrorInstance`, а не через ручные Deployment'ы;
-- OW credentials, parser proxy pool и steamcmd upstream proxy хранятся в отдельных `Secret`;
-- parser использует свой proxy pool на application level;
-- `steamcmd-runner` использует один активный upstream proxy через TUN внутри pod;
+- Учётные данные хранятся в Secret и монтируются только в parser;
+- Каталог прокси централизован, а runner переключает активный upstream через TUN внутри pod;
 - UI работает через Kubernetes API: создаёт и редактирует `MirrorInstance` и связанные `Secret`, показывает статусы, ресурсы и pod logs.
 
 ## Code Layout
@@ -72,6 +71,37 @@ helm upgrade --install auto-updater ./charts/auto-updater \
 ```
 
 ## Production Release Flow
+
+### k3d на существующем Docker-хосте
+
+Нужны Docker, k3d, kubectl, Helm и Python 3.11+. Для одноузлового кластера
+используйте отдельный именованный Docker volume для данных local-path.
+API кластера остаётся на loopback, текущий контекст kubectl не изменяется.
+
+```bash
+k3d cluster create auto-updater --servers 1 --agents 0 \
+  --api-port 127.0.0.1:6550 \
+  --volume auto-updater-data:/var/lib/rancher/k3s/storage@server:0 \
+  --kubeconfig-update-default=false --kubeconfig-switch-context=false
+
+python3 scripts/release_k3d.py --cluster auto-updater \
+  --tag release-1 --values /path/to/values.yaml
+
+export KUBECONFIG="$(k3d kubeconfig write auto-updater)"
+kubectl -n auto-updater port-forward svc/auto-updater-ui 8080:8080
+```
+
+Панель доступна на `http://127.0.0.1:8080`. В values задайте `ui.auth` с
+уникальным паролем или ссылкой на существующий Secret. Для постоянного доступа
+можно настроить ingress с TLS и опубликовать его на свободном порту хоста.
+При каждом релизе используйте новый тег образа. Скрипт импортирует образ прямо
+в k3d и применяет CRD и Helm chart в указанном кластере.
+
+Остановка и повторный запуск кластера сохраняют его состояние. Пауза экземпляра
+сохраняет PVC; удаление экземпляра по-прежнему удаляет его данные. Перед
+удалением или пересозданием самого кластера нужно сохранить Kubernetes-ресурсы
+и данные PVC. Docker volume сам по себе не восстанавливает объекты Kubernetes.
+Для существующего TUN sidecar проверьте наличие `/dev/net/tun` в узле k3d.
 
 Для k3s/buildah есть готовый release-скрипт: `scripts/release_k3s_buildah.sh`.
 
@@ -328,14 +358,31 @@ docker run --rm \
 
 ## Прокси
 
-Parser proxy pool поддерживает:
+Каталог прокси в панели управления поддерживает HTTP, HTTPS, SOCKS5 и SOCKS5h.
+Для каждой записи можно задать общий предел активных запросов, разрешенные
+workload, их индивидуальные пределы и режим параллельной работы групп.
+По умолчанию группы определяются источником скрапа (Steam, Factorio).
+В режиме exclusive одновременно работает только одна группа.
+Слот runner занят на весь вызов DepotDownloader, слот parser — на один
+HTTP-запрос, включая получение тела ответа.
 
-- `http://`
-- `https://`
-- `socks5://`
-- `socks5h://`
+В кластере общие ограничения атомарно обновляются через Kubernetes API.
+Отозванное разрешение не возвращает доступ к прежнему proxy pool. При
+намеренной остановке workload его PVC сохраняется.
 
-`steamcmd-runner` принимает один upstream proxy URL и валидирует его тип относительно `spec.steamcmd.proxy.type`.
+Для существующих экземпляров можно перенести старые адреса в каталог.
+Сначала выполните пробный импорт на выбранном контексте Kubernetes:
+
+```bash
+python3 scripts/import_legacy_proxies.py --namespace auto-updater
+python3 scripts/import_legacy_proxies.py --namespace auto-updater --apply
+```
+
+Импорт объединяет одинаковые адреса; для каждого импортированного прокси
+устанавливается один общий слот и exclusive-режим. При конфликте
+учётных данных требуется выбрать корректную запись в каталоге.
+Старые секреты сохраняются для отката. После импорта доступ к прокси
+регулируется каталогом.
 
 ## Проверка
 

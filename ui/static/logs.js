@@ -4,7 +4,7 @@
   const tagFilters = document.getElementById("log-tag-filters");
   const tailSelect = document.getElementById("log-tail");
   const pauseButton = document.getElementById("log-pause");
-  const refreshButton = document.getElementById("log-refresh");
+  const refreshButton = document.getElementById("workspace-refresh");
   const copyButton = document.getElementById("log-copy");
   const output = document.getElementById("log-output");
   const logState = document.getElementById("log-state");
@@ -43,7 +43,6 @@
   const ANSI_ESCAPE_RE = /\u001B\[[0-?]*[ -/]*[@-~]/g;
   const ANSI_C1_RE = /\u009B[0-?]*[ -/]*[@-~]/g;
   const TIMESTAMP_PREFIX_RE = /^(\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}(?:,\d+)?\s+)(.*)$/;
-  const ACCESS_LOG_TIMESTAMP_RE = /\[\d{2}\/[A-Za-z]{3}\/\d{4}:\d{2}:\d{2}:\d{2}\s+[+-]\d{4}\]/g;
   let currentTarget = config.target || "parser";
   let parserTag = config.tag || "all";
   let availableTagOptions = ALL_TAG_OPTION.slice();
@@ -51,6 +50,9 @@
   let inFlight = false;
   let queuedForcedRefresh = false;
   let lastBody = "";
+  const search = document.getElementById("log-search");
+  const timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone;
+  document.getElementById("log-timezone").textContent = timeZone;
   let lastRxBytes = null;
   let lastTxBytes = null;
   let lastMetricsTime = null;
@@ -108,15 +110,6 @@
     );
   }
 
-  function formatRangeDuration(firstTimestamp, lastTimestamp) {
-    const firstMs = parseTimestampMs(firstTimestamp);
-    const lastMs = parseTimestampMs(lastTimestamp);
-    if (firstMs == null || lastMs == null || lastMs <= firstMs) {
-      return "";
-    }
-    return `${Math.round((lastMs - firstMs) / 1000)}s`;
-  }
-
   function formatBytesToBits(bytesPerSecond) {
     if (bytesPerSecond == null || bytesPerSecond === 0) {
       return "0 bps";
@@ -145,100 +138,25 @@
     return deltaBytes / deltaTime;
   }
 
-  function canonicalLogLine(line) {
-    const { body } = splitTimestamp(line);
-    return (body || line)
-      .replace(ACCESS_LOG_TIMESTAMP_RE, "")
-      .replace(/\s{2,}/g, " ")
-      .trim();
-  }
-
   function renderLogLine(line) {
-    const sanitized = stripAnsi(line);
-    let prefix = "";
-    let token = "";
-    let suffix = "";
-    const { timestamp, body } = splitTimestamp(sanitized);
-    if (timestamp) {
-      const leveled = /^([A-Z]+)(.*)$/.exec(body);
-      if (!leveled) {
-        return escapeHtml(sanitized);
-      }
-      prefix = `${timestamp} `;
-      [, token, suffix] = leveled;
-    } else {
-      const leveled = /^([A-Z]+)(\[\d+\].*)$/.exec(sanitized)
-        || /^([A-Z]+)(\s+.*)$/.exec(sanitized);
-      if (!leveled) {
-        return escapeHtml(sanitized);
-      }
-      [, token, suffix] = leveled;
-    }
-    if (!token) {
-      return escapeHtml(sanitized);
-    }
-    const tone = STATUS_TONES[token.toUpperCase()];
-    if (!tone) {
-      return escapeHtml(sanitized);
-    }
-    return `${escapeHtml(prefix)}<span class="log-status tone-${tone}">${escapeHtml(token)}</span>${escapeHtml(suffix)}`;
+    const { timestamp, body } = splitTimestamp(stripAnsi(line));
+    const parsed = /^([A-Z]+)\s*(?:\[([a-z0-9_-]+)\])?\s*(.*)$/i.exec(body);
+    const level = parsed && STATUS_TONES[parsed[1].toUpperCase()] ? parsed[1].toUpperCase() : '';
+    const source = level && parsed[2] ? parsed[2].toUpperCase() : '';
+    const message = level ? parsed[3] : body;
+    const ms = parseTimestampMs(timestamp);
+    const time = ms == null ? timestamp : new Date(ms).toLocaleTimeString([], {hour12:false, hour:'2-digit',minute:'2-digit',second:'2-digit',fractionalSecondDigits:3});
+    return `<span class="log-time" title="${escapeHtml(timestamp)}">${escapeHtml(time)}</span><span class="log-status tone-${STATUS_TONES[level] || 'muted'}">${escapeHtml(level)}</span><span class="log-source">${escapeHtml(source)}</span><span class="log-message">${escapeHtml(message)}</span>`;
   }
-
   function renderLogEntry(line) {
-    return `<span class="log-line">${renderLogLine(line)}</span>`;
-  }
-
-  function buildLogGroups(lines) {
-    const groups = [];
-    lines.forEach((line) => {
-      const { timestamp, body } = splitTimestamp(line);
-      const signature = canonicalLogLine(line);
-      const previous = groups[groups.length - 1];
-      if (previous && previous.signature === signature) {
-        previous.lines.push(line);
-        if (timestamp) {
-          previous.lastTimestamp = timestamp;
-        }
-        return;
-      }
-      groups.push({
-        signature,
-        summaryLine: signature || body || line,
-        lines: [line],
-        firstTimestamp: timestamp,
-        lastTimestamp: timestamp,
-      });
-    });
-    return groups;
-  }
-
-  function stripTimestampMillis(timestamp) {
-    return (timestamp || "").replace(/,\d{1,3}$/, "");
-  }
-
-  function renderLogGroup(group) {
-    const countLabel = `${group.lines.length} repeated lines`;
-    const durationText = formatRangeDuration(group.firstTimestamp, group.lastTimestamp);
-    const firstTimestampClean = stripTimestampMillis(group.firstTimestamp);
-    const lastTimestampClean = stripTimestampMillis(group.lastTimestamp);
-    const rangeText = group.firstTimestamp && group.lastTimestamp
-      ? group.firstTimestamp === group.lastTimestamp
-        ? firstTimestampClean
-        : `${firstTimestampClean} -> ${lastTimestampClean}${durationText ? ` (${durationText})` : ""}`
-      : "";
-    const summaryLine = group.summaryLine || "(blank line)";
-    return `<details class="log-group"><summary class="log-group-summary"><span class="log-group-count">${escapeHtml(countLabel)}</span><span class="log-group-message">${renderLogLine(summaryLine)}</span>${rangeText ? `<span class="log-group-range">${escapeHtml(rangeText)}</span>` : ""}</summary><div class="log-group-body">${group.lines.map((line) => renderLogEntry(line)).join("")}</div></details>`;
+    return `<div class="log-line"><div class="log-row">${renderLogLine(line)}</div><button type="button" class="button secondary log-copy-line" data-copy-line="${escapeHtml(line)}" title="Copy line" aria-label="Copy line">Copy</button></div>`;
   }
 
   function renderLogBody(text) {
-    const normalized = normalizeLogText(text);
-    const lines = normalized.split("\n");
-    if (lines.length > 1 && lines[lines.length - 1] === "") {
-      lines.pop();
-    }
-    return buildLogGroups(lines)
-      .map((group) => (group.lines.length > 1 ? renderLogGroup(group) : renderLogEntry(group.lines[0])))
-      .join("");
+    const needle = search.value.toLowerCase();
+    const lines = normalizeLogText(text).split("\n").filter((line)=>line && line.toLowerCase().includes(needle));
+    document.getElementById('log-count').textContent = `${lines.length} entries`;
+    return lines.map(renderLogEntry).join('') || '<div class="empty-state">No matching log lines</div>';
   }
 
   function updateHistory() {
@@ -294,29 +212,17 @@
   }
 
   function renderTagFilters() {
-    if (!tagFilters) {
-      return;
-    }
-    const visible = currentTarget === "parser";
-    tagFilters.hidden = !visible;
-    if (!visible) {
-      tagFilters.innerHTML = "";
-      return;
-    }
-    tagFilters.innerHTML = availableTagOptions.map((option) => {
-      const value = String(option.value || "all");
-      const label = String(option.label || value.toUpperCase());
-      const active = value === parserTag ? " active" : "";
-      return `<button type="button" class="filter-chip${active}" data-log-tag="${escapeHtml(value)}">${escapeHtml(label)}</button>`;
-    }).join("");
-    Array.from(tagFilters.querySelectorAll("[data-log-tag]")).forEach((button) => {
-      button.addEventListener("click", () => {
-        parserTag = button.dataset.logTag || "all";
-        renderTagFilters();
-        refreshLogs(true);
-      });
-    });
+    if (!tagFilters) return;
+    tagFilters.disabled = currentTarget !== 'parser';
+    tagFilters.replaceChildren(...availableTagOptions.map(option=>new Option(option.value==='all'?'Source · All':option.label,option.value)));
+    tagFilters.value = parserTag;
   }
+  tagFilters.addEventListener('change',()=> { parserTag=tagFilters.value; refreshLogs(true); });
+  search.addEventListener('input',()=>{output.innerHTML=renderLogBody(lastBody);});
+  output.addEventListener('click', event=>{
+    const button=event.target.closest('[data-copy-line]');
+    if(button) navigator.clipboard.writeText(button.dataset.copyLine).then(()=>window.autoUpdater.showToast('Line copied','success'),()=>window.autoUpdater.showToast('Copy failed','error'));
+  });
 
   function setTagOptions(options, preserveSelection = false) {
     if (!Array.isArray(options) || options.length === 0) {
@@ -356,6 +262,12 @@
         cache: "no-store",
       });
       const payload = await parseLogResponse(response, requestTarget, requestTail, requestTag);
+      if (response.status === 404) {
+        lastBody = "No running workload. Logs will appear when it starts.";
+        output.innerHTML = renderLogBody(lastBody);
+        logState.textContent = "Unavailable";
+        return;
+      }
       if (!response.ok && !payload.logText) {
         throw new Error(payload.error || `HTTP ${response.status}`);
       }
@@ -458,7 +370,7 @@
       output.innerHTML = renderLogBody(lastBody);
       updated.textContent = new Date().toLocaleTimeString();
       logState.textContent = "Error";
-      window.autoUpdater.showToast(`Log refresh failed: ${error.message}`, "error");
+
     } finally {
       inFlight = false;
       if (queuedForcedRefresh) {
@@ -471,6 +383,7 @@
   targetButtons.forEach((button) => {
     button.addEventListener("click", () => {
       currentTarget = button.dataset.target || "parser";
+      lastBody = ""; lastRxBytes = lastTxBytes = lastMetricsTime = lastRxSpeed = lastTxSpeed = firstRxBytes = firstTxBytes = firstMetricsTime = null;
       setActiveTarget();
       renderTagFilters();
       refreshLogs(true);
@@ -480,7 +393,7 @@
   tailSelect.addEventListener("change", () => refreshLogs(true));
   pauseButton.addEventListener("click", () => {
     paused = !paused;
-    pauseButton.textContent = paused ? "Resume" : "Pause";
+    pauseButton.textContent = paused ? "Resume logs" : "Pause logs";
     logState.textContent = paused ? "Paused" : "Live";
     if (!paused) {
       refreshLogs(true);
@@ -499,5 +412,5 @@
   setActiveTarget();
   renderTagFilters();
   refreshLogs(true);
-  window.setInterval(() => refreshLogs(false), 2000);
+  window.setInterval(() => refreshLogs(false), 10000);
 })();

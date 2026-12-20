@@ -1,37 +1,17 @@
-<section class="panel-section">
-  <div class="toolbar">
-    <div class="toolbar-left">
-      <div class="segmented" id="log-targets">
-        $target_buttons_html
-      </div>
-      <label class="compact-field">
-        <span>Tail</span>
-        <select id="log-tail" class="input compact-select">
-          <option value="200" $tail_200_selected>200 lines</option>
-          <option value="400" $tail_400_selected>400 lines</option>
-          <option value="800" $tail_800_selected>800 lines</option>
-          <option value="1600" $tail_1600_selected>1600 lines</option>
-        </select>
-      </label>
-      <div class="filter-row" id="log-tag-filters" aria-label="Log tag filters"></div>
-    </div>
-    <div class="toolbar-right">
-      <div class="toolbar-note" id="log-state">Connecting...</div>
-      <button type="button" class="button secondary" id="log-pause">Pause</button>
-      <button type="button" class="button secondary" id="log-refresh">Refresh</button>
-      <button type="button" class="button secondary" id="log-copy">Copy</button>
-    </div>
-  </div>
-  <div class="meta-grid compact">
-    <div><span class="meta-label">Instance</span><strong>$instance_name</strong></div>
-    <div><span class="meta-label">Target</span><strong id="log-target-label">$target_label</strong></div>
-    <div><span class="meta-label">Pod</span><strong id="log-pod-name">n/a</strong></div>
+<section class="panel-section logs-panel">
+  <h2 class="section-title">Live logs</h2><p class="cell-subtle">Select a workload and filter the latest log lines.</p>
+  <div class="toolbar"><div class="segmented" id="log-targets">$target_buttons_html</div><div class="toolbar-right"><span id="log-state" class="toolbar-note">Connecting…</span><button type="button" class="button secondary" id="log-pause">Pause logs</button></div></div>
+  <p class="toolbar-note log-updated">Last updated <span id="log-updated">initial</span> · <span id="log-timezone"></span></p>
+  <div class="meta-grid compact log-meta">
     <div><span class="meta-label">Container</span><strong id="log-container-name">n/a</strong></div>
+    <div><span class="meta-label">Pod</span><strong id="log-pod-name">n/a</strong></div>
     <div><span class="meta-label">Download</span><strong id="log-network-rx">n/a</strong></div>
     <div><span class="meta-label">Upload</span><strong id="log-network-tx">n/a</strong></div>
-    <div><span class="meta-label">Last update</span><strong id="log-updated">initial</strong></div>
+    <div><span class="meta-label">Workload</span><strong id="log-target-label">$target_label</strong></div>
   </div>
+  <div class="log-header"><span>Time (local)</span><span>Level</span><select id="log-tag-filters" aria-label="Log source"><option value="all">Source</option></select><label class="log-message-search"><span>Message</span><input id="log-search" type="search" placeholder="Search log text" aria-label="Search log text"></label></div>
   <div class="log-console" id="log-output">(loading)</div>
+  <div class="log-footer"><span id="log-count">0 entries</span><label class="compact-field"><span>Tail</span><select id="log-tail" class="input compact-select"><option value="200" $tail_200_selected>200 lines</option><option value="400" $tail_400_selected>400 lines</option><option value="800" $tail_800_selected>800 lines</option><option value="1600" $tail_1600_selected>1600 lines</option></select></label><button type="button" class="button secondary" id="log-copy">Copy logs</button></div>
 </section>
 <script id="logs-config" type="application/json">$logs_config_json</script>
 <script src="$logs_js_href"></script>

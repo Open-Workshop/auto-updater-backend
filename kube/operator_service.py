@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import hashlib
 import os
 import time
 from dataclasses import dataclass
@@ -37,6 +38,7 @@ from kube.mirror_instance import (
     workload_service_name,
 )
 from core.instance_schema import get_parser_contract
+from core.proxy_catalog import ProxyCatalog, assigned_proxies, is_managed
 
 
 @dataclass
@@ -119,10 +121,17 @@ class MirrorInstanceOperator:
             time.sleep(self.settings.interval_seconds)
 
     def reconcile_all(self) -> None:
+        catalog = ProxyCatalog(self.settings.namespace)
+        try:
+            catalog.reap()
+            proxy_data, _ = catalog.load()
+        except Exception:
+            logging.exception("Failed to reconcile proxy catalog; retrying")
+            return
         instances = list_instances(self.settings.namespace)
         for instance in instances:
             try:
-                self.reconcile_instance(instance)
+                self.reconcile_instance(instance, proxy_data=proxy_data)
             except Exception as exc:
                 logging.exception(
                     "Failed to reconcile MirrorInstance %s",
@@ -130,7 +139,7 @@ class MirrorInstanceOperator:
                 )
                 self._mark_reconcile_error(instance, exc)
 
-    def reconcile_instance(self, instance: dict[str, Any]) -> None:
+    def reconcile_instance(self, instance: dict[str, Any], *, proxy_data: dict | None = None) -> None:
         normalized = normalize_instance(instance)
         name = instance_name(normalized)
         model = from_instance_dict(normalized)
@@ -155,11 +164,20 @@ class MirrorInstanceOperator:
                 or ""
             )
         runner_proxy_url = secret_values.get("runnerProxySecretRef", "")
+        runner = contract.workload_for_mode("runner")
+        managed_proxies = assigned_proxies(proxy_data, name, runner.workload_id) if proxy_data and runner else {}
+        if proxy_data and runner and is_managed(proxy_data, name, runner.workload_id):
+            runner_proxy_url = ""
+        runner_config_hash = ""
 
-        if runner_proxy_url:
+        if runner_proxy_url or managed_proxies:
+            config_secret = (build_runner_config_secret(normalized, runner_proxy_url, managed_proxies)
+                             if managed_proxies else build_runner_config_secret(normalized, runner_proxy_url))
+            config_json = config_secret.get("stringData", {}).get("config.json", "")
+            runner_config_hash = hashlib.sha256(config_json.encode()).hexdigest()
             upsert_secret(
                 self.settings.namespace,
-                build_runner_config_secret(normalized, runner_proxy_url),
+                config_secret,
             )
         else:
             delete_secret(
@@ -181,6 +199,8 @@ class MirrorInstanceOperator:
                     self.settings.app_image,
                     self.settings.singbox_image,
                     runner_proxy_url if workload.mode == "runner" else "",
+                    managed_proxies=managed_proxies if workload.mode == "runner" else None,
+                    runner_config_hash=runner_config_hash if workload.mode == "runner" else "",
                 ),
             )
         self._sync_status(normalized)

@@ -8,16 +8,19 @@ from typing import Iterable
 LOG_TAG_ALL = "all"
 LOG_TAG_PARSER = "parser"
 LOG_TAG_STEAM = "steam"
+LOG_TAG_FACTORIO = "factorio"
 LOG_TAG_OW = "ow"
 LOG_TAG_OTHER = "other"
 KNOWN_LOG_TAGS = (
     LOG_TAG_PARSER,
     LOG_TAG_STEAM,
+    LOG_TAG_FACTORIO,
     LOG_TAG_OW,
     LOG_TAG_OTHER,
 )
 PREFERRED_LOG_TAG_ORDER = (
     LOG_TAG_STEAM,
+    LOG_TAG_FACTORIO,
     LOG_TAG_OW,
     LOG_TAG_PARSER,
     LOG_TAG_OTHER,
@@ -31,6 +34,7 @@ PREFERRED_UI_LOG_TAG_ORDER = (
 LOG_TAG_LABELS = {
     LOG_TAG_ALL: "All",
     LOG_TAG_STEAM: "Steam",
+    LOG_TAG_FACTORIO: "Factorio",
     LOG_TAG_OW: "OW",
     LOG_TAG_PARSER: "Parser",
     LOG_TAG_OTHER: "Other",
@@ -53,6 +57,8 @@ def _default_log_tag(record: logging.LogRecord) -> str:
     path = str(getattr(record, "pathname", "") or "").replace("\\", "/")
     if "/steam/" in path:
         return LOG_TAG_STEAM
+    if "/factorio/" in path:
+        return LOG_TAG_FACTORIO
     if "/ow/" in path:
         return LOG_TAG_OW
     if "/services/parser_service.py" in path or "/sync/" in path:

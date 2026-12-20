@@ -1,19 +1,19 @@
 <section class="$shell_class">
-  <section class="page-top">
-    <div>
-      <div class="eyebrow">$eyebrow</div>
-      <h1>$heading</h1>
-      <div class="subtitle">$subtitle</div>
-    </div>
-  </section>
-  <form class="settings-form" method="post" action="$action_url">
+  <form class="settings-form" method="post" action="$action_url" data-wizard="$wizard">
     <input type="hidden" name="original_name" value="$original_name">
     <input type="hidden" name="return_path" value="$return_path">
-    $error_summary_html
-    $sections_html
-    <div class="page-actions">
-      <button type="submit">Save instance</button>
-      <a class="button secondary" href="$back_url">$back_label</a>
+    <aside class="panel-section settings-nav"><h2>$nav_title</h2>$nav_html</aside>
+    <div class="panel-section settings-content">
+      $error_summary_html
+      $sections_html
+      <div class="page-actions settings-actions">
+        <button type="button" class="button secondary" data-step-back hidden>Back</button>
+        <a class="button secondary" href="$back_url">$back_label</a>
+        <button type="button" data-step-next hidden>Next</button>
+        <button type="submit" data-save-instance>$save_label</button>
+      </div>
     </div>
   </form>
+  $extra_actions
+  <script src="$form_js_href"></script>
 </section>

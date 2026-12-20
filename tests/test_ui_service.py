@@ -579,14 +579,14 @@ class UIDashboardTests(unittest.IsolatedAsyncioTestCase):
                 response = await client.get("/auto-updater/", headers=_auth_headers())
                 self.assertEqual(response.status, 200)
                 text = await response.text()
-                self.assertIn("Operations Control Center", text)
+                self.assertIn("Bot Control", text)
                 self.assertIn("Search instances", text)
                 self.assertIn("Running sync", text)
-                self.assertIn("CPU live", text)
-                self.assertIn("Disk cap / used / req", text)
+                self.assertIn("CPU / Memory", text)
+                self.assertIn("Disk", text)
                 self.assertIn("Resources", text)
-                self.assertIn("Proxy health", text)
-                self.assertIn("/auto-updater/proxy-stats", text)
+                self.assertIn("Proxies", text)
+                self.assertIn("/auto-updater/proxies", text)
                 self.assertIn("/auto-updater/assets/app.css", text)
                 self.assertIn("/auto-updater/assets/dashboard.js", text)
             finally:
@@ -703,7 +703,7 @@ class UIDashboardTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIn("Top anomalies", text)
                 self.assertIn("Broken proxies", text)
                 self.assertIn("Outcome mix", text)
-                self.assertIn("Ranked proxy board", text)
+                self.assertIn("Proxy endpoints", text)
                 self.assertIn("proxy-anomalies", text)
                 self.assertIn("proxy-board", text)
                 self.assertIn("proxy_stats.js", text)
@@ -907,7 +907,7 @@ class UIDashboardTests(unittest.IsolatedAsyncioTestCase):
         finally:
             await client.close()
 
-    async def test_settings_tab_renders_expert_mode_collapsed(self) -> None:
+    async def test_settings_tab_renders_configuration_sections(self) -> None:
         with patch("ui.ui_handlers._load_instance_summary", return_value=_sample_summary()):
             with patch("ui.ui_handlers.get_instance", return_value=_sample_instance()):
                 with patch("ui.ui_forms.read_secret_value", side_effect=_secret_value):
@@ -921,9 +921,9 @@ class UIDashboardTests(unittest.IsolatedAsyncioTestCase):
                         )
                         self.assertEqual(response.status, 200)
                         text = await response.text()
-                        self.assertIn("Expert mode", text)
+                        self.assertIn("Runtime tuning", text)
                         self.assertIn("Raw sync JSON merge", text)
-                        self.assertIn('<details class="panel-section expert-panel">', text)
+                        self.assertIn('data-form-panel="raw"', text)
                     finally:
                         await client.close()
 
@@ -1208,7 +1208,7 @@ class UIDashboardTests(unittest.IsolatedAsyncioTestCase):
                             text = await response.text()
                             self.assertIn("Save failed.", text)
                             self.assertIn("sync_json_patch", text)
-                            self.assertIn("<details class=\"panel-section expert-panel\" open>", text)
+                            self.assertIn('data-form-panel="raw"', text)
                         finally:
                             await client.close()
 

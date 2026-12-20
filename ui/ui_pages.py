@@ -39,6 +39,7 @@ def _action_form(
     confirm: str = "",
     return_path: str = "/",
     extra_fields: dict[str, Any] | None = None,
+    disabled: bool = False,
 ) -> str:
     classes = f"button {button_class}".strip()
     form_attrs = " data-async='true'" if action else ""
@@ -52,7 +53,7 @@ def _action_form(
     <form class="inline-form" method="post" action="{_escape(action)}"{form_attrs}>
       {extra_inputs}
       <input type="hidden" name="return_path" value="{_escape(return_path)}">
-      <button type="submit" class="{classes}">{_escape(label)}</button>
+      <button type="submit" class="{classes}" {'disabled' if disabled else ''}>{_escape(label)}</button>
     </form>
     """
 
@@ -63,29 +64,28 @@ def _instance_actions(settings: UISettings, summary: dict[str, Any], *, return_p
     urls = summary["urls"]
     return "".join(
         [
-            f"<a class='button secondary' href='{_escape(urls['detail'])}'>Open</a>",
-            f"<a class='button secondary' href='{_escape(urls['logs'])}'>Logs</a>",
             _action_form(
                 action=urls["sync"],
                 label="Sync now",
-                confirm=f"Trigger sync now for {name}?",
+                disabled=not summary["enabled"],
                 return_path=return_path,
             ),
             _action_form(
                 action=urls["toggle"],
                 label=toggle_label,
                 button_class="secondary",
-                confirm=f"{toggle_label} {name}?",
                 return_path=return_path,
             ),
+            f'<details class="action-menu"><summary class="button secondary">⋯ More</summary><div class="menu-content"><a href="{_escape(_url(settings, "/"))}">Back to instances</a>',
             _action_form(
                 action=urls["delete"],
                 label="Delete",
                 button_class="warn",
-                confirm=f"Delete {name}? This also removes the managed secrets.",
+                confirm=f"Delete {name}? Its stored data and credentials will be removed.",
                 return_path=return_path,
                 extra_fields={"parser_type": summary.get("parserType") or ""},
             ),
+            "</div></details>",
         ]
     )
 
@@ -93,67 +93,6 @@ def _instance_actions(settings: UISettings, summary: dict[str, Any], *, return_p
 def _resource_label(resources: dict[str, Any], key: str, fallback: str = "n/a") -> str:
     value = str(resources.get(key) or "").strip()
     return value or fallback
-
-
-def _resource_cell(item: dict[str, Any]) -> str:
-    total = dict(item.get("resources") or {})
-    workload_lines = "".join(
-        f"<div class='resource-detail'>{_escape(str(workload.get('label') or workload.get('id') or 'Workload'))} · "
-        f"{_escape(_resource_label(dict(workload.get('resources') or {}), 'cpuLabel'))} · "
-        f"{_escape(_resource_label(dict(workload.get('resources') or {}), 'memoryLabel'))} · "
-        f"{_escape(_resource_label(dict(workload.get('resources') or {}), 'diskLabel'))}</div>"
-        for workload in list(item.get("workloads") or [])
-    )
-    return f"""
-    <div class="resource-stack">
-      <div class="resource-summary">
-        <span class="resource-chip">CPU {_escape(_resource_label(total, "cpuLabel"))}</span>
-        <span class="resource-chip">RAM {_escape(_resource_label(total, "memoryLabel"))}</span>
-        <span class="resource-chip">Disk {_escape(_resource_label(total, "diskLabel"))}</span>
-      </div>
-      {workload_lines}
-    </div>
-    """
-
-
-def _workloads_cell(item: dict[str, Any]) -> str:
-    parts = []
-    for workload in list(item.get("workloads") or []):
-        parts.append(
-            f"""
-            <div class="workload-line">
-              <span class="pill tone-{_escape(workload.get('tone') or 'muted')}">{_escape(workload.get('label') or workload.get('id') or 'Workload')} · {_escape(workload.get('state') or 'Unknown')}</span>
-              <div class="cell-subtle">{_escape(workload.get('podName') or 'n/a')}</div>
-            </div>
-            """
-        )
-    return "".join(parts) or "<div class='cell-subtle'>n/a</div>"
-
-
-def _dashboard_rows(settings: UISettings, items: list[dict[str, Any]]) -> str:
-    rows = []
-    for item in items:
-        rows.append(
-            f"""
-            <tr data-health="{_escape(item['health'])}" data-sync-state="{_escape(item['syncState'])}" data-instance="{_escape(item['name'])}">
-              <td>
-                <div class="primary-cell">
-                  <a class="row-link" href="{_escape(item['urls']['detail'])}">{_escape(item['name'])}</a>
-                  <div class="cell-subtle">{_escape(item.get('parserLabel') or '')} · {_escape(item.get('sourceSubtitle') or '')}</div>
-                </div>
-              </td>
-              <td><span class="pill tone-{'healthy' if item['enabled'] else 'muted'}">{'Enabled' if item['enabled'] else 'Paused'}</span></td>
-              <td><span class="pill tone-{_escape(item['healthTone'])}">{_escape(item['health'])}</span></td>
-              <td><span class="pill tone-{_sync_state_tone(item['syncState'])}">{_escape(item['syncState'])}</span></td>
-              <td>{_escape(item['lastSyncLabel'])}</td>
-              <td class="error-cell">{_escape(item['errorSummary'])}</td>
-              <td>{_workloads_cell(item)}</td>
-              <td>{_resource_cell(item)}</td>
-              <td class="actions-cell">{_instance_actions(settings, item, return_path='/')}</td>
-            </tr>
-            """
-        )
-    return "".join(rows)
 
 
 def _dashboard_counts(items: list[dict[str, Any]]) -> dict[str, int]:
@@ -187,26 +126,20 @@ def _dashboard(
     counts = _dashboard_counts(items)
     body = render_template(
         "dashboard.html",
-        title=_escape(settings.title),
-        subtitle=_escape(
-            "Fast operational view of all mirror instances, with filters, live actions, and quick access to logs and investigations."
-        ),
+        title="Instances",
+        subtitle="Overview and control of mirror instances.",
         new_instance_url=_escape(_url(settings, "/instances/new")),
         proxy_stats_url=_escape(_url(settings, "/proxy-stats")),
         metrics_html="".join(
             [
                 _summary_metric("All instances", counts["All"], "muted"),
                 _summary_metric("Healthy", counts["Healthy"], "healthy"),
-                _summary_metric("Running sync", counts["Running"], "info"),
-                _summary_metric("Degraded", counts["Degraded"], "warning"),
-                _summary_metric("Error", counts["Error"], "error"),
+                _summary_metric("Sync running", counts["Running"], "info"),
                 _summary_metric("Paused", counts["Disabled"], "muted"),
-                _summary_metric("CPU live", _resource_label(resource_totals, "cpuLabel"), "info"),
-                _summary_metric("Memory live", _resource_label(resource_totals, "memoryLabel"), "info"),
-                _summary_metric("Disk cap / used / req", _resource_label(resource_totals, "diskLabel"), "muted"),
+                _summary_metric("CPU / Memory", f'{_resource_label(resource_totals, "cpuLabel")} / {_resource_label(resource_totals, "memoryLabel")}', "info"),
+                _summary_metric("Disk", _resource_label(resource_totals, "diskLabel"), "muted"),
             ]
         ),
-        rows_html=_dashboard_rows(settings, items),
         dashboard_payload_json=_json_script({"items": items, "counts": counts, "resources": resource_totals}),
         dashboard_config_json=_json_script({"apiUrl": _url(settings, "/api/instances")}),
         dashboard_js_href=_escape(_url(settings, "/assets/dashboard.js")),
@@ -380,55 +313,26 @@ def _proxy_anomaly_strip_html(settings: UISettings, items: list[dict[str, Any]],
 
 def _proxy_board_cards_html(settings: UISettings, items: list[dict[str, Any]], selected_window: str) -> str:
     if not items:
-        return "<div class='empty-state'>No proxy telemetry is available yet.</div>"
-    cards = []
+        return '<tr><td colspan="8" class="empty-state">No proxy telemetry is available yet.</td></tr>'
+    rows = []
     for item in items:
-        stats = dict(item.get("stats") or {})
+        stats = item.get("stats") or {}
         proxy_key = str(item.get("proxyKey") or item.get("proxyLabel") or "")
-        proxy_label = str(item.get("proxyLabel") or proxy_key)
-        status_label = str(item.get("statusLabel") or "Idle")
-        status_tone = str(item.get("statusTone") or "muted")
-        detail_url = _proxy_detail_url(settings, proxy_key, selected_window)
-        top_error = dict(stats.get("topError") or {})
-        cards.append(
-            f"""
-            <a class="proxy-board-card" href="{_escape(detail_url)}">
-              <div class="proxy-board-header">
-                <div class="proxy-board-title-wrap">
-                  <code class="proxy-endpoint">{_escape(proxy_label)}</code>
-                  <div class="cell-subtle">{_escape(f"{int(item.get('workingPodCount') or 0)} pods with success · {int(item.get('podCount') or 0)} pods seen")}</div>
-                </div>
-                <div class="proxy-board-status">
-                  <span class="pill tone-{_escape(status_tone)}">{_escape(status_label)}</span>
-                  <span class="proxy-board-error">{_escape(f"{top_error.get('label')} × {int(top_error.get('count') or 0)}" if top_error.get("label") else "No error")}</span>
-                </div>
-              </div>
-              <div class="proxy-board-grid">
-                <div class="proxy-board-cell">
-                  <span class="meta-label">Coverage</span>
-                  <strong>{_escape(f"{int(item.get('workingPodCount') or 0)} / {int(item.get('podCount') or 0)}")}</strong>
-                  <span class="cell-subtle">{_escape(f"{int(item.get('sourceCount') or 0)} source pods")}</span>
-                </div>
-                <div class="proxy-board-cell">
-                  <span class="meta-label">Success</span>
-                  <strong>{_escape(int(stats.get('successCalls') or 0))}</strong>
-                  <span class="cell-subtle">{_escape(f"{int(stats.get('totalCalls') or 0)} total calls")}</span>
-                </div>
-                <div class="proxy-board-cell">
-                  <span class="meta-label">Failures</span>
-                  <strong>{_escape(int(stats.get('failureCalls') or 0))}</strong>
-                  <span class="cell-subtle">{_escape(_proxy_percent_label(float(stats.get('failureRate') or 0.0)))} failure rate</span>
-                </div>
-                <div class="proxy-board-cell">
-                  <span class="meta-label">Avg latency</span>
-                  <strong>{_escape(_proxy_latency_label(stats.get("averageResponseMs")))}</strong>
-                  <span class="cell-subtle">{_escape(_proxy_rate_label(stats.get('requestsPerSecond'), stats.get('requestsPerMinute')))} rps / rpm</span>
-                </div>
-              </div>
-            </a>
-            """
+        href = _escape(_proxy_detail_url(settings, proxy_key, selected_window))
+        label = _escape(item.get("proxyLabel") or proxy_key)
+        status = _escape(item.get("statusLabel") or "Idle")
+        tone = _escape(item.get("statusTone") or "muted")
+        error = _escape((stats.get("topError") or {}).get("label") or "—")
+        rows.append(
+            f'<tr><td><a class="row-link" href="{href}">{label}</a></td>'
+            f'<td><span class="pill tone-{tone}">{status}</span></td>'
+            f'<td>{int(item.get("workingPodCount") or 0)} / {int(item.get("podCount") or 0)}</td>'
+            f'<td>{int(stats.get("successCalls") or 0)}</td>'
+            f'<td>{int(stats.get("failureCalls") or 0)} · {_escape(_proxy_percent_label(float(stats.get("failureRate") or 0)))}</td>'
+            f'<td>{_escape(_proxy_latency_label(stats.get("averageResponseMs")))}</td>'
+            f'<td>{error}</td><td><a class="button secondary" href="{href}">Details</a></td></tr>'
         )
-    return "".join(cards)
+    return "".join(rows)
 
 
 def _proxy_chart_legend_html(entries: list[dict[str, Any]]) -> str:
@@ -662,10 +566,10 @@ def _proxy_stats_page(
     body = render_template(
         "proxy_stats.html",
         title=_escape("Proxy Health"),
-        subtitle=_escape("Proxy triage by normalized endpoint. Broken and degraded proxies rise first, and each card opens a dedicated detail view."),
-        dashboard_url=_escape(_url(settings, "/")),
+        subtitle=_escape("Request outcomes, latency and errors by proxy endpoint."),
+        dashboard_url=_escape(_url(settings, "/proxies")),
         hero_note=_escape(
-            f"{proxy_count} endpoints · {pods_with_success} pods reported successful proxy calls · {source_responded} / {source_total} parser pods responded · window {window_label} · updated {generated_at_label}"
+            f"{proxy_count} endpoints · {pods_with_success} pods reported successful proxy calls · {source_responded} / {source_total} workload pods responded · window {window_label} · updated {generated_at_label}"
             if source_total
             else f"Waiting for proxy telemetry · window {window_label}"
         ),
@@ -679,7 +583,7 @@ def _proxy_stats_page(
         chart_legend_html=_proxy_chart_legend_html(chart_entries)
         or "<div class='empty-state'>No proxy calls have been observed yet.</div>",
         toolbar_note=_escape(
-            f"{source_responded} / {source_total} parser pods responded · updated {generated_at_label}"
+            f"{source_responded} / {source_total} workload pods responded · updated {generated_at_label}"
             if source_total
             else "Waiting for proxy telemetry..."
         ),
@@ -695,7 +599,7 @@ def _proxy_stats_page(
         ),
         proxy_stats_js_href=_escape(_url(settings, "/assets/proxy_stats.js")),
     )
-    return _layout(settings, body, flash=flash, flash_kind=flash_kind, page_title=settings.title)
+    return _layout(settings, body, flash=flash, flash_kind=flash_kind, page_title=settings.title, active="proxies", breadcrumb="Proxies / Health")
 
 
 def _proxy_detail_metrics_html(summary: dict[str, Any], source_info: dict[str, Any]) -> str:
@@ -710,7 +614,7 @@ def _proxy_detail_metrics_html(summary: dict[str, Any], source_info: dict[str, A
     return "".join(
         [
             _summary_metric("Pod coverage", f"{pods_working} / {pods_seen}", "info"),
-            _summary_metric("Parser pods", f"{source_responded} / {source_total}", "muted"),
+            _summary_metric("Workload pods", f"{source_responded} / {source_total}", "muted"),
             _summary_metric("Success calls", int(summary.get("successCalls") or 0), "healthy"),
             _summary_metric("Failure calls", failure_calls, "error" if failure_calls else "muted"),
             _summary_metric("Avg latency", _proxy_latency_label(summary.get("averageResponseMs")), "info"),
@@ -740,9 +644,9 @@ def _proxy_stats_detail_page(
     body = render_template(
         "proxy_detail.html",
         title=_escape(proxy_label),
-        subtitle=_escape("Normalized endpoint detail across parser pods. Use the timeline to see how this proxy behaved over the selected window."),
+        subtitle=_escape("Normalized endpoint detail across workload pods. Use the timeline to see how this proxy behaved over the selected window."),
         hero_note=_escape(
-            f"{int(summary.get('podsWithTraffic') or 0)} pods saw traffic · {int(summary.get('podsWithSuccess') or 0)} pods had success · {int(sources.get('responded') or 0)} / {int(sources.get('total') or 0)} parser pods responded · updated {generated_at_label}"
+            f"{int(summary.get('podsWithTraffic') or 0)} pods saw traffic · {int(summary.get('podsWithSuccess') or 0)} pods had success · {int(sources.get('responded') or 0)} / {int(sources.get('total') or 0)} workload pods responded · updated {generated_at_label}"
             if sources.get("total")
             else f"Waiting for proxy detail · window {window_label}"
         ),
@@ -765,7 +669,7 @@ def _proxy_stats_detail_page(
         ),
         proxy_detail_js_href=_escape(_url(settings, "/assets/proxy_detail.js")),
     )
-    return _layout(settings, body, flash=flash, flash_kind=flash_kind, page_title=proxy_label)
+    return _layout(settings, body, flash=flash, flash_kind=flash_kind, page_title=proxy_label, active="proxies", breadcrumb=f"Proxies / {proxy_label} / Health")
 
 
 def _tab_link(settings: UISettings, summary: dict[str, Any], tab: str, active_tab: str, label: str, extra_query: str = "") -> str:
@@ -786,32 +690,39 @@ def _overview_tab(settings: UISettings, summary: dict[str, Any], return_path: st
     )
     workloads_html = "".join(
         f"""
-        <section class="panel-section">
-          <div class="section-title">{_escape(workload.get('label') or workload.get('id') or 'Workload')}</div>
+        <section class="workload-card">
+          <div class="workload-heading"><strong>{_escape(workload.get('label') or workload.get('id') or 'Workload')}</strong><span class="pill tone-{_escape(workload.get('tone') or 'muted')}">{_escape(workload.get('state') or 'Unknown')}</span></div>
           <div class="meta-grid">
             <div><span class="meta-label">Pod</span><strong>{_escape(workload.get('podName') or 'n/a')}</strong></div>
-            <div><span class="meta-label">Status</span><span class="pill tone-{_escape(workload.get('tone') or 'muted')}">{_escape(workload.get('state') or 'Unknown')}</span></div>
             <div><span class="meta-label">Image</span><code>{_escape(workload.get('image') or 'n/a')}</code></div>
             <div><span class="meta-label">Service</span><code>{_escape(workload.get('serviceName') or 'n/a')}</code></div>
           </div>
+          <div class="page-actions"><a class="button secondary" href="{_escape(summary['urls']['logs'] + '&target=' + quote(str(workload.get('id') or 'parser')))}">Logs</a><a class="button secondary" href="{_escape(summary['urls']['resources'])}">Resources</a></div>
         </section>
         """
         for workload in list(summary.get("workloads") or [])
     )
+    resources = summary.get("resources") or {}
+    def usage_row(label: str, text: str, value: Any, capacity: Any) -> str:
+        bar = f'<progress value="{min(value, capacity)}" max="{capacity}"></progress>' if value is not None and capacity else ''
+        return f'<div class="usage-row"><span class="meta-label">{label}</span><strong>{_escape(text)}</strong>{bar}</div>'
+    conditions_html = "".join(f'<div class="condition-line"><span class="pill tone-{"healthy" if condition.get("status") == "True" else "muted"}">{_escape(condition.get("type"))}</span><span>{_escape(condition.get("status"))}</span></div>' for condition in summary.get("conditions", [])) or '<div class="cell-subtle">No conditions reported</div>'
     return render_template(
         "overview_tab.html",
         health_metric=_summary_metric("Health", summary["health"], summary["healthTone"]),
         sync_metric=_summary_metric("Sync state", summary["syncState"], _sync_state_tone(summary["syncState"])),
-        last_sync_metric=_summary_metric("Last sync", summary["lastSyncLabel"], "muted"),
-        enabled_metric=_summary_metric("Enabled", "Yes" if summary["enabled"] else "No", "healthy" if summary["enabled"] else "muted"),
+        last_sync_metric=_summary_metric("Last sync", (str(summary["lastSyncFinishedAt"])[:16].replace("T", " ") + " UTC") if summary.get("lastSyncFinishedAt") else "Not yet", "muted"),
+        enabled_metric=_summary_metric("Disk usage", f'{resources["diskUsedBytes"] / resources["diskCapacityBytes"]:.0%}' if resources.get("diskUsedBytes") is not None and resources.get("diskCapacityBytes") else "n/a"),
+        enabled_label="Yes" if summary["enabled"] else "No",
+        settings_url=_escape(summary["urls"]["settings"]),
         error_block=error_block,
         phase=_escape(summary["phase"]),
         parser_label=_escape(summary.get("parserLabel") or ""),
         parser_type=_escape(summary.get("parserType") or ""),
         overview_pairs_html=overview_pairs_html,
         workloads_html=workloads_html,
-        actions_html=_instance_actions(settings, summary, return_path=return_path),
-        conditions_json=_escape(json.dumps(summary["conditions"], ensure_ascii=False, indent=2, sort_keys=True)),
+        usage_html="".join([usage_row("CPU",_resource_label(resources,"cpuLabel"),resources.get("cpuMilliCores"),resources.get("cpuCapacityMilliCores")),usage_row("RAM",_resource_label(resources,"memoryLabel"),resources.get("memoryBytes"),resources.get("memoryCapacityBytes")),usage_row("Disk",_resource_label(resources,"diskLabel"),resources.get("diskUsedBytes"),resources.get("diskCapacityBytes"))]),
+        conditions_html=conditions_html,
     )
 
 
@@ -860,6 +771,7 @@ def _logs_tab(
 
 def _resources_tab(entries: list[dict[str, Any]]) -> str:
     sections = []
+    options = []
     for index, entry in enumerate(entries):
         summary = f"{entry['kind']} · {entry['name']}"
         if entry["error"]:
@@ -871,16 +783,18 @@ def _resources_tab(entries: list[dict[str, Any]]) -> str:
             sort_keys=True,
             default=_json_dump_default,
         )
+        options.append(f'<button type="button" class="resource-option{" active" if index == 0 else ""}" data-resource="{index}" role="tab" aria-selected="{str(index == 0).lower()}"><strong>{_escape(entry["name"])}</strong><small>{_escape(entry["kind"])}</small></button>')
         sections.append(
             f"""
-            <details class="panel-section resource-entry" {'open' if index == 0 else ''}>
-              <summary>{_escape(summary)}</summary>
-              <pre>{_escape(rendered_payload)}</pre>
-            </details>
+            <section class="resource-entry" data-resource-panel="{index}" {'' if index == 0 else 'hidden'}>
+              <div class="workload-heading"><h2>{_escape(summary)}</h2><button class="button secondary" type="button" data-copy-resource>Copy JSON</button></div>
+              <p class="cell-subtle">Kubernetes resource definition · Read only</p><pre>{_escape(rendered_payload)}</pre>
+            </section>
             """
         )
     return render_template(
         "resources_tab.html",
+        resource_options="".join(options),
         sections_html="".join(sections) or "<section class='panel-section empty-state'>No related resources found.</section>",
     )
 
@@ -912,6 +826,7 @@ def _detail_page(
     body = render_template(
         "detail.html",
         name=_escape(summary["name"]),
+        source_label=_escape(f"{summary.get('parserLabel', '')} · {summary.get('sourceSubtitle', '')}"),
         health_tone=_escape(summary["healthTone"]),
         health=_escape(summary["health"]),
         sync_state_tone=_sync_state_tone(summary["syncState"]),
@@ -929,7 +844,7 @@ def _detail_page(
         ),
         tab_body=tab_body,
     )
-    return _layout(settings, body, flash=flash, flash_kind=flash_kind, page_title=summary["name"])
+    return _layout(settings, body, flash=flash, flash_kind=flash_kind, page_title=summary["name"], active=tab if tab in {"logs", "resources"} else "instances", breadcrumb=f"Instances / {summary['name']} / {tab.title()}", instance_urls=summary["urls"])
 
 
 def _new_instance_page(settings: UISettings, context: dict[str, Any], flash: str, flash_kind: str) -> str:
@@ -938,4 +853,4 @@ def _new_instance_page(settings: UISettings, context: dict[str, Any], flash: str
         dashboard_url=_escape(_url(settings, "/")),
         form_html=_settings_form(settings, context, return_path="/", embedded=False),
     )
-    return _layout(settings, body, flash=flash, flash_kind=flash_kind, page_title="New instance")
+    return _layout(settings, body, flash=flash, flash_kind=flash_kind, page_title="New instance", breadcrumb="Instances / New")

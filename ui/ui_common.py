@@ -46,7 +46,7 @@ def load_ui_settings() -> UISettings:
 
 
 def _escape(value: Any) -> str:
-    return html.escape(str(value or ""), quote=True)
+    return html.escape(str(value if value is not None else ""), quote=True)
 
 
 def _json_script(value: Any) -> str:

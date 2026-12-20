@@ -38,6 +38,8 @@ def _resource_usage(
         "diskCapacityBytes": disk_capacity_bytes,
         "diskUsedBytes": disk_used_bytes,
         "diskRequestedBytes": disk_requested_bytes,
+        "cpuCapacityMilliCores": node_capacity_millicores,
+        "memoryCapacityBytes": node_capacity_bytes,
         "cpuLabel": _format_cpu_percent(cpu_millicores, node_capacity_millicores),
         "memoryLabel": _format_memory_percent(memory_bytes, node_capacity_bytes),
         "diskLabel": _format_disk_usage(

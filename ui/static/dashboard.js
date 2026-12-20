@@ -1,203 +1,105 @@
 (() => {
-  const root = document.getElementById("instance-table-body");
-  const searchInput = document.getElementById("instance-search");
-  const filterButtons = Array.from(document.querySelectorAll("#instance-filters [data-filter]"));
-  const refreshButton = document.getElementById("dashboard-refresh");
-  const syncState = document.getElementById("dashboard-sync-state");
-  const metricsRoot = document.getElementById("dashboard-metrics");
-  const payloadNode = document.getElementById("dashboard-payload");
-  const configNode = document.getElementById("dashboard-config");
-
-  if (!root || !payloadNode || !configNode) {
-    return;
+  const root = document.getElementById('instance-table-body');
+  const inspector = document.getElementById('fleet-inspector');
+  const search = document.getElementById('instance-search');
+  const state = document.getElementById('dashboard-sync-state');
+  const config = JSON.parse(document.getElementById('dashboard-config').textContent);
+  let payload = JSON.parse(document.getElementById('dashboard-payload').textContent);
+  const query = new URLSearchParams(location.search);
+  const initialView = query.get('view');
+  let selected = query.get('instance') || '';
+  let filter = 'All';
+  let fetching = false;
+  let refreshQueued = false;
+  const esc = window.autoUpdater.escapeHtml;
+  const label = (value) => esc(value ?? 'n/a');
+  const tone = (value) => ({Healthy:'healthy', Ready:'healthy', Succeeded:'healthy', Running:'info', Error:'error', Failed:'error', Degraded:'warning'}[value] || 'muted');
+  const pill = (value) => `<span class="pill tone-${tone(value)}">${esc(value === 'Disabled' ? 'Paused' : value)}</span>`;
+  const metric = (name, value, kind, note = '') => `<section class="metric-card"><div class="metric-label">${esc(name)}</div><div class="metric-value metric-${kind}">${label(value)}</div><small>${esc(note)}</small></section>`;
+  function progress(value, capacity, kind) {
+    if (value == null || !capacity) return '';
+    return `<progress class="${kind}" value="${Math.min(value, capacity)}" max="${capacity}"></progress>`;
   }
-
-  const config = JSON.parse(configNode.textContent || "{}");
-  const apiUrl = config.apiUrl || "";
-  let activeFilter = "All";
-  let searchTerm = "";
-  let payload = JSON.parse(payloadNode.textContent || "{}");
-  let items = payload.items || [];
-  let resourceTotals = payload.resources || {};
-
-  function escapeHtml(value) {
-    return String(value ?? "")
-      .replace(/&/g, "&amp;")
-      .replace(/</g, "&lt;")
-      .replace(/>/g, "&gt;")
-      .replace(/"/g, "&quot;");
+  function usage(resource = {}) {
+    const cpu = resource.cpuMilliCores == null ? 'n/a' : `${resource.cpuMilliCores}m`;
+    const ram = resource.memoryBytes == null ? 'n/a' : `${Math.round(resource.memoryBytes / 1048576)} MiB`;
+    return `<div class="fleet-usage"><span>CPU ${cpu}</span>${progress(resource.cpuMilliCores, resource.cpuCapacityMilliCores, 'cpu')}<span>RAM ${ram}</span>${progress(resource.memoryBytes, resource.memoryCapacityBytes, 'memory')}</div>`;
   }
-
-  function toneForSync(value) {
-    if (value === "Running") return "info";
-    if (value === "Failed") return "warning";
-    if (value === "Succeeded") return "healthy";
-    return "muted";
+  function action(item, key, title, icon, kind = 'secondary') {
+    const confirm = key === 'delete' ? `Delete ${item.name}? Its stored data and credentials will be removed.` : '';
+    return `<form class="inline-form" method="post" action="${esc(item.urls[key])}" data-async="true" data-confirm="${esc(confirm)}"><input type="hidden" name="return_path" value="/"><input type="hidden" name="parser_type" value="${esc(item.parserType)}"><button type="submit" class="button ${kind}" title="${esc(title)}" aria-label="${esc(title)}" ${key === 'sync' && !item.enabled ? 'disabled' : ''}>${esc(icon || title)}</button></form>`;
   }
-
-  function countItems(list) {
-    const counts = { All: list.length, Healthy: 0, Running: 0, Degraded: 0, Error: 0, Disabled: 0 };
-    for (const item of list) {
-      if (counts[item.health] !== undefined) counts[item.health] += 1;
-      if (item.syncState === "Running") counts.Running += 1;
-    }
-    return counts;
+  function menu(item) {
+    return `<details class="action-menu"><summary class="button secondary" aria-label="More actions">⋯</summary><div class="menu-content"><a href="${esc(item.urls.detail)}">Open instance</a><a href="${esc(item.urls.logs)}">Logs</a><a href="${esc(item.urls.settings)}">Settings</a>${action(item, 'delete', 'Delete instance', '', 'warn')}</div></details>`;
   }
-
-  function metricHtml(label, value, tone) {
-    return `
-      <section class="metric-card tone-${tone}">
-        <div class="metric-label">${escapeHtml(label)}</div>
-        <div class="metric-value">${escapeHtml(value)}</div>
-      </section>
-    `;
+  function row(item) {
+    const picked = item.name === selected;
+    return `<tr class="${picked ? 'selected' : ''}" data-instance="${esc(item.name)}"><td><button class="instance-select" type="button" data-select="${esc(item.name)}" aria-pressed="${picked}">${esc(item.name)}</button><div class="cell-subtle">${esc(item.sourceSubtitle)}</div></td><td>${pill(item.health)}</td><td>${pill(item.syncState)}</td><td title="${esc(item.lastSyncLabel)}">${esc(item.syncState === 'Running' ? 'In progress' : item.lastSyncFinishedAt ? new Date(item.lastSyncFinishedAt).toLocaleString() : item.lastSyncLabel)}</td><td>${usage(item.resources)}</td><td><div class="row-actions">${action(item, 'sync', 'Sync now', '▷')}${action(item, 'toggle', item.enabled ? 'Pause' : 'Resume', item.enabled ? 'Ⅱ' : '▷')}${menu(item)}</div></td></tr>`;
   }
-
-  function resourceLabel(resources, key, fallback = "n/a") {
-    const value = resources && resources[key];
-    return value ? String(value) : fallback;
+  function renderMetrics() {
+    const counts = payload.counts || {};
+    const totals = payload.resources || {};
+    const diskPercent = totals.diskUsedBytes != null && totals.diskCapacityBytes ? `${Math.round(100*totals.diskUsedBytes/totals.diskCapacityBytes)}%` : 'n/a';
+    document.getElementById('dashboard-metrics').innerHTML = [metric('Instances', counts.All, 'muted', `${(payload.items || []).filter(i=>i.enabled).length} enabled`),metric('Healthy',counts.Healthy,'healthy',`${counts.Degraded || 0} degraded · ${counts.Error || 0} error`),metric('Sync running',counts.Running,'info',`${(payload.items || []).filter(i=>i.syncState==='Failed').length} failed`),metric('Paused',counts.Disabled,'muted'),metric('CPU / Memory',`${totals.cpuLabel || 'n/a'} / ${totals.memoryLabel || 'n/a'}`,'muted','Live bot usage'),metric('Disk',diskPercent,'warning',totals.diskLabel)].join('');
   }
-
-  function resourceCellHtml(label, resources) {
-    return `${escapeHtml(label)} · ${escapeHtml(resourceLabel(resources, "cpuLabel"))} · ${escapeHtml(resourceLabel(resources, "memoryLabel"))} · ${escapeHtml(resourceLabel(resources, "diskLabel"))}`;
+  function renderInspector(item) {
+    if (!item) { inspector.innerHTML = '<div class="empty-state">Select an instance to inspect its status and actions.</div>'; return; }
+    const resources = item.resources || {};
+    const pairs = [['Last sync',item.lastSyncLabel],['Phase',item.phase],...(item.overviewPairs || [])];
+    const tabs = [['Overview','detail'],['Logs','logs'],['Resources','resources'],['Settings','settings']];
+    inspector.innerHTML = `<h2><a href="${esc(item.urls.detail)}">${esc(item.name)}</a></h2><p class="cell-subtle">${esc(item.parserLabel)} · ${esc(item.sourceSubtitle)}</p><div class="inspector-status">${pill(item.health)} ${pill(item.syncState)}</div><nav class="tabs inspector-tabs">${tabs.map(([title,key])=>`<a class="tab-link ${key==='detail'?'active':''}" href="${esc(item.urls[key])}">${title}</a>`).join('')}</nav><div class="row-actions">${action(item,'sync','Sync now','', '')}${action(item,'toggle',item.enabled?'Pause':'Resume')}${menu(item)}</div><div class="inspector-pairs">${pairs.map(([name,value])=>`<div><span class="meta-label">${esc(name)}</span><strong>${label(value)}</strong></div>`).join('')}</div><h3>Workloads</h3>${(item.workloads || []).map(w=>`<div class="workload-card"><div class="workload-heading"><strong>◇ ${esc(w.label)}</strong>${pill(w.state)}</div><div class="cell-subtle">${esc(w.podName || 'n/a')}</div>${usage(w.resources)}</div>`).join('')}<div class="inspector-pairs"><div><span class="meta-label">Disk usage</span><strong>${label(resources.diskLabel)}</strong>${progress(resources.diskUsedBytes, resources.diskCapacityBytes,'cpu')}</div></div>${item.lastError ? `<p class="notice notice-error">${esc(item.lastError)}</p>` : ''}`;
   }
-
-  function workloadsCellHtml(item) {
-    const workloads = Array.isArray(item.workloads) ? item.workloads : [];
-    if (!workloads.length) {
-      return '<div class="cell-subtle">n/a</div>';
-    }
-    return workloads.map((workload) => `
-      <div class="workload-line">
-        <span class="pill tone-${escapeHtml(workload.tone || "muted")}">${escapeHtml(workload.label || workload.id || "Workload")} · ${escapeHtml(workload.state || "Unknown")}</span>
-        <div class="cell-subtle">${escapeHtml(workload.podName || "n/a")}</div>
-      </div>
-    `).join("");
-  }
-
-  function rowHtml(item) {
-    const toggleLabel = item.enabled ? "Pause" : "Resume";
-    const totalResources = item.resources || {};
-    const workloadResources = Array.isArray(item.workloads) ? item.workloads : [];
-    return `
-      <tr data-health="${escapeHtml(item.health)}" data-instance="${escapeHtml(item.name)}">
-        <td>
-          <div class="primary-cell">
-            <a class="row-link" href="${escapeHtml(item.urls.detail)}">${escapeHtml(item.name)}</a>
-            <div class="cell-subtle">${escapeHtml(item.parserLabel || "")} · ${escapeHtml(item.sourceSubtitle || "")}</div>
-          </div>
-        </td>
-        <td><span class="pill tone-${item.enabled ? "healthy" : "muted"}">${item.enabled ? "Enabled" : "Paused"}</span></td>
-        <td><span class="pill tone-${escapeHtml(item.healthTone)}">${escapeHtml(item.health)}</span></td>
-        <td><span class="pill tone-${toneForSync(item.syncState)}">${escapeHtml(item.syncState)}</span></td>
-        <td>${escapeHtml(item.lastSyncLabel)}</td>
-        <td class="error-cell">${escapeHtml(item.errorSummary || "—")}</td>
-        <td>${workloadsCellHtml(item)}</td>
-        <td>
-          <div class="resource-stack">
-            <div class="resource-summary">
-              <span class="resource-chip">CPU ${escapeHtml(resourceLabel(totalResources, "cpuLabel"))}</span>
-              <span class="resource-chip">RAM ${escapeHtml(resourceLabel(totalResources, "memoryLabel"))}</span>
-              <span class="resource-chip">Disk ${escapeHtml(resourceLabel(totalResources, "diskLabel"))}</span>
-            </div>
-            ${workloadResources.map((workload) => `<div class="resource-detail">${resourceCellHtml(workload.label || workload.id || "Workload", workload.resources || {})}</div>`).join("")}
-          </div>
-        </td>
-        <td class="actions-cell">
-          <a class="button secondary" href="${escapeHtml(item.urls.detail)}">Open</a>
-          <a class="button secondary" href="${escapeHtml(item.urls.logs)}">Logs</a>
-          <form class="inline-form" method="post" action="${escapeHtml(item.urls.sync)}" data-async="true" data-confirm="Trigger sync now for ${escapeHtml(item.name)}?">
-            <input type="hidden" name="return_path" value="/">
-            <button type="submit" class="button">Sync now</button>
-          </form>
-          <form class="inline-form" method="post" action="${escapeHtml(item.urls.toggle)}" data-async="true" data-confirm="${toggleLabel} ${escapeHtml(item.name)}?">
-            <input type="hidden" name="return_path" value="/">
-            <button type="submit" class="button secondary">${toggleLabel}</button>
-          </form>
-          <form class="inline-form" method="post" action="${escapeHtml(item.urls.delete)}" data-async="true" data-confirm="Delete ${escapeHtml(item.name)}? This also removes the managed secrets.">
-            <input type="hidden" name="return_path" value="/">
-            <button type="submit" class="button warn">Delete</button>
-          </form>
-        </td>
-      </tr>
-    `;
-  }
-
-  function renderMetrics(counts, resources) {
-    metricsRoot.innerHTML = [
-      metricHtml("All instances", counts.All, "muted"),
-      metricHtml("Healthy", counts.Healthy, "healthy"),
-      metricHtml("Running sync", counts.Running, "info"),
-      metricHtml("Degraded", counts.Degraded, "warning"),
-      metricHtml("Error", counts.Error, "error"),
-      metricHtml("Paused", counts.Disabled, "muted"),
-      metricHtml("CPU live", resourceLabel(resources, "cpuLabel"), "info"),
-      metricHtml("Memory live", resourceLabel(resources, "memoryLabel"), "info"),
-      metricHtml("Disk cap / used / req", resourceLabel(resources, "diskLabel"), "muted"),
-    ].join("");
-  }
-
   function renderTable() {
-    const filtered = items.filter((item) => {
-      const matchesFilter = activeFilter === "All"
-        || (activeFilter === "Running" ? item.syncState === "Running" : item.health === activeFilter);
-      const needle = searchTerm.trim().toLowerCase();
-      if (!needle) return matchesFilter;
-      const haystack = [
-        item.name,
-        item.parserLabel,
-        item.sourceSubtitle,
-        item.errorSummary,
-        ...(Array.isArray(item.workloads) ? item.workloads.flatMap((workload) => [workload.label, workload.podName]) : []),
-      ].join(" ").toLowerCase();
-      return matchesFilter && haystack.includes(needle);
-    });
-    root.innerHTML = filtered.map(rowHtml).join("") || `
-      <tr>
-        <td colspan="9">
-          <div class="empty-state">No instances match the current filters.</div>
-        </td>
-      </tr>
-    `;
-    window.autoUpdater.bindActionForms(root, refreshData);
-  }
-
-  function renderAll() {
-    renderMetrics(countItems(items), resourceTotals);
-    renderTable();
-  }
-
-  async function refreshData() {
-    syncState.textContent = "Refreshing...";
-    try {
-      const response = await fetch(apiUrl, { headers: { Accept: "application/json" }, cache: "no-store" });
-      const payload = await response.json();
-      if (!response.ok) {
-        throw new Error(payload.error || `HTTP ${response.status}`);
-      }
-      items = payload.items || [];
-      resourceTotals = payload.resources || {};
-      renderAll();
-      syncState.textContent = `Auto-refresh every 10s · updated ${new Date().toLocaleTimeString()}`;
-    } catch (error) {
-      syncState.textContent = "Auto-refresh failed";
-      window.autoUpdater.showToast(`Dashboard refresh failed: ${error.message}`, "error");
+    const all = payload.items || [];
+    const term = search.value.trim().toLowerCase();
+    const visible = all.filter(i => (filter === 'All' || (filter === 'Running' ? i.syncState === 'Running' : i.health === filter)) && [i.name,i.parserLabel,i.sourceSubtitle,i.errorSummary].join(' ').toLowerCase().includes(term));
+    if (!visible.some(i=>i.name === selected)) selected = visible[0]?.name || '';
+    const groups = new Map();
+    for (const item of visible) {
+      const key = item.parserType;
+      if (!groups.has(key)) groups.set(key, []);
+      groups.get(key).push(item);
     }
+    root.innerHTML = [...groups.values()].map(group => `<tr class="fleet-group"><th colspan="6" scope="rowgroup">${esc(group[0].parserLabel)} <small>${group.length}</small></th></tr>${group.map(row).join('')}`).join('') || '<tr><td colspan="6"><div class="empty-state">No instances match the current filters.</div></td></tr>';
+    document.getElementById('instance-count').textContent = `${visible.length} instances · ${filter === 'All' ? 'all states' : filter}`;
+    const issue = all.filter(i=>i.lastError).sort((a,b)=>String(b.lastSyncFinishedAt).localeCompare(String(a.lastSyncFinishedAt)))[0];
+    document.getElementById('fleet-footer').innerHTML = `<p class="cell-subtle">Showing ${visible.length} of ${all.length} instances</p>${issue ? `<div class="fleet-issue"><div><strong>${esc(issue.name)}</strong><p>${esc(issue.errorSummary)}</p></div><a class="button secondary" href="${esc(issue.urls.detail)}">Inspect</a></div>` : ''}`;
+    renderInspector(visible.find(i=>i.name===selected));
+    window.autoUpdater.bindActionForms(root, refresh);
+    window.autoUpdater.bindActionForms(inspector, refresh);
   }
-
-  filterButtons.forEach((button) => {
-    button.addEventListener("click", () => {
-      activeFilter = button.dataset.filter || "All";
-      filterButtons.forEach((node) => node.classList.toggle("active", node === button));
-      renderTable();
-    });
-  });
-  searchInput.addEventListener("input", () => {
-    searchTerm = searchInput.value || "";
+  async function refresh() {
+    if (fetching) { refreshQueued = true; return; }
+    fetching = true;
+    state.textContent = 'Refreshing…';
+    try {
+      const response = await fetch(config.apiUrl, {cache:'no-store', headers:{Accept:'application/json'}});
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      payload = await response.json();
+      renderMetrics();
+      if (!document.querySelector('.action-menu[open], form[data-working=true]')) renderTable();
+      state.textContent = `Updated ${new Date().toLocaleTimeString()}`;
+    } catch (error) { state.textContent = `Refresh failed · ${error.message}`; }
+    finally { fetching = false; if (refreshQueued) {refreshQueued=false; refresh();} }
+  }
+  root.addEventListener('click', event => {
+    if (event.target.closest('form, details, a')) return;
+    const tr = event.target.closest('tr[data-instance]');
+    if (!tr) return;
+    selected = tr.dataset.instance;
+    if (initialView === 'logs' || initialView === 'resources') { location.href = payload.items.find(i=>i.name===selected).urls[initialView]; return; }
+    const url = new URL(location.href); url.searchParams.set('instance', selected); history.replaceState(null,'',url);
     renderTable();
   });
-  refreshButton.addEventListener("click", refreshData);
-  renderAll();
-  window.autoUpdater.bindActionForms(document, refreshData);
-  window.setInterval(refreshData, 10000);
+  document.getElementById('instance-filters').addEventListener('click',event=>{
+    const button = event.target.closest('[data-filter]'); if(!button) return;
+    filter = button.dataset.filter;
+    document.querySelectorAll('#instance-filters [data-filter]').forEach(b=>b.classList.toggle('active', b===button));
+    renderTable();
+  });
+  search.addEventListener('input',renderTable);
+  document.getElementById('workspace-refresh').addEventListener('click',refresh);
+  if(initialView === 'logs' || initialView === 'resources') state.textContent = `Select an instance to open ${initialView}`;
+  renderMetrics(); renderTable();
+  setInterval(refresh,10000);
 })();
