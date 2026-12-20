@@ -584,7 +584,7 @@ class UIDashboardTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIn("Running sync", text)
                 self.assertIn("CPU / Memory", text)
                 self.assertIn("Disk", text)
-                self.assertIn("Resources", text)
+                self.assertNotIn('aria-label="Operations"', text)
                 self.assertIn("Proxies", text)
                 self.assertIn("/auto-updater/proxies", text)
                 self.assertIn("/auto-updater/assets/app.css", text)

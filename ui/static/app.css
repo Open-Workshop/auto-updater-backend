@@ -1092,18 +1092,20 @@ progress.memory::-moz-progress-bar { background:var(--healthy); }
 .action-menu { position:relative; }
 .action-menu summary { list-style:none; cursor:pointer; }
 .action-menu .menu-content { position:absolute; z-index:12; right:0; top:calc(100% + 4px); width:180px; background:#1a2636; border:1px solid var(--line); border-radius:7px; padding:5px; box-shadow:0 10px 24px #0007; }
+.action-menu .menu-content[popover] { position:fixed; inset:auto; margin:0; width:min(180px,calc(100vw - 16px)); max-height:calc(100dvh - 16px); overflow:auto; }
 .menu-content > a,.menu-content form,.menu-content form button { display:block; width:100%; padding:8px; text-decoration:none; color:var(--ink); text-align:left; font-size:13px!important; }
 .menu-content a:hover { background:var(--accent-soft); }
 .menu-content form button.warn { color:var(--error); }
 .fleet-footer { border-top:1px solid var(--line); padding:16px; }
 .fleet-issue { display:flex; align-items:center; justify-content:space-between; gap:8px; padding:12px; border:1px solid var(--line); border-radius:7px; margin-top:12px; background:var(--panel-strong); }
 .fleet-issue p { font-size:12px; color:var(--muted); overflow-wrap:anywhere; }
-.fleet-inspector { position:sticky; top:72px; min-height:420px; }
+.fleet-inspector { position:sticky; top:72px; min-height:420px; min-width:0; overflow-wrap:anywhere; }
+.fleet-inspector .row-actions { flex-wrap:wrap; }
 .fleet-inspector h2 a { color:var(--ink); text-decoration:none; }
 .fleet-inspector .cell-subtle { margin-top:5px; }
 .inspector-status { display:flex; gap:10px; margin:12px 0; }
-.inspector-tabs { margin:0 -17px 12px; justify-content:space-between; }
-.inspector-tabs .tab-link { padding:9px 10px; font-size:12px; }
+.inspector-tabs { margin:0 0 12px; display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); gap:0; }
+.inspector-tabs .tab-link { padding:9px 3px; font-size:12px; text-align:center; }
 .inspector-pairs { border-top:1px solid var(--line); border-bottom:1px solid var(--line); margin:16px 0; padding:16px 0; display:grid; gap:14px; grid-template-columns:repeat(2,minmax(0,1fr)); font-size:13px; }
 .inspector-pairs strong { overflow-wrap:anywhere; display:block; }
 .inspector-pairs:last-child { grid-template-columns:1fr; }

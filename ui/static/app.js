@@ -92,6 +92,64 @@
     }
   }
 
+  function positionActionMenu(details) {
+    const anchor = details.querySelector("summary").getBoundingClientRect();
+    const menu = details.querySelector(".menu-content");
+    const gap = 4;
+    const edge = 8;
+    const spaceBelow = window.innerHeight - anchor.bottom - edge - gap;
+    const spaceAbove = anchor.top - edge - gap;
+    const openAbove = spaceBelow < menu.offsetHeight && spaceAbove > spaceBelow;
+    menu.style.maxHeight = `${Math.max(0, openAbove ? spaceAbove : spaceBelow)}px`;
+    const left = Math.max(edge, Math.min(anchor.right - menu.offsetWidth, window.innerWidth - menu.offsetWidth - edge));
+    const top = openAbove ? anchor.top - menu.offsetHeight - gap : anchor.bottom + gap;
+    menu.style.left = `${left}px`;
+    menu.style.top = `${top}px`;
+  }
+
+  document.addEventListener("toggle", event => {
+    const details = event.target;
+    if (!details.matches("details.action-menu")) return;
+    const menu = details.querySelector(".menu-content");
+    if (!menu || typeof menu.showPopover !== "function") return;
+    if (details.open) {
+      menu.setAttribute("popover", "manual");
+      menu.style.maxHeight = "";
+      menu.showPopover();
+      positionActionMenu(details);
+    } else if (menu.matches(":popover-open")) {
+      menu.hidePopover();
+    }
+  }, true);
+
+  function repositionActionMenus(event) {
+    document.querySelectorAll("details.action-menu[open]").forEach(details => {
+      const menu = details.querySelector(".menu-content");
+      if (!menu.matches(":popover-open") || menu.contains(event.target instanceof Node ? event.target : null)) return;
+      const anchor = details.querySelector("summary").getBoundingClientRect();
+      const container = details.closest(".table-wrap, .fleet-inspector");
+      const bounds = container?.getBoundingClientRect();
+      if (anchor.bottom <= 0 || anchor.top >= window.innerHeight ||
+          (bounds && (anchor.right <= bounds.left || anchor.left >= bounds.right ||
+                      anchor.bottom <= bounds.top || anchor.top >= bounds.bottom))) {
+        details.open = false;
+        return;
+      }
+      menu.style.maxHeight = "";
+      positionActionMenu(details);
+    });
+  }
+
+  window.addEventListener("scroll", repositionActionMenus, true);
+  window.addEventListener("resize", repositionActionMenus);
+  document.addEventListener("keydown", event => {
+    if (event.key !== "Escape") return;
+    document.querySelectorAll("details.action-menu[open]").forEach(details => {
+      details.open = false;
+      details.querySelector("summary").focus();
+    });
+  });
+
   window.autoUpdater = { showToast, bindActionForms, escapeHtml };
   document.addEventListener("DOMContentLoaded", () => {
     bindActionForms();

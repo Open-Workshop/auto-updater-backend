@@ -844,7 +844,7 @@ def _detail_page(
         ),
         tab_body=tab_body,
     )
-    return _layout(settings, body, flash=flash, flash_kind=flash_kind, page_title=summary["name"], active=tab if tab in {"logs", "resources"} else "instances", breadcrumb=f"Instances / {summary['name']} / {tab.title()}", instance_urls=summary["urls"])
+    return _layout(settings, body, flash=flash, flash_kind=flash_kind, page_title=summary["name"], active=tab if tab in {"logs", "resources"} else "instances", breadcrumb=f"Instances / {summary['name']} / {tab.title()}")
 
 
 def _new_instance_page(settings: UISettings, context: dict[str, Any], flash: str, flash_kind: str) -> str:
