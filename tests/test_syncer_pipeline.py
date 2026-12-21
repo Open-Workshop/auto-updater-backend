@@ -242,6 +242,46 @@ class SyncerPipelineTests(unittest.TestCase):
         self.assertEqual(api.add_mod_tag_calls, [])
         self.assertEqual(api.delete_mod_tag_calls, [])
 
+    def test_tag_manager_prefers_grouped_duplicate_in_any_api_order(self) -> None:
+        grouped = {"id": 42, "name": "1.6", "group": {"id": 1, "name": "Version"}}
+        flat = {"id": 99, "name": "1.6"}
+        for tags in ([grouped, flat], [flat, grouped]):
+            with self.subTest(tags=tags):
+                api = _TagApiStub(tags=tags, current_tag_ids=[99])
+                manager = self.syncer.TagManager(api, 3, 50, enabled=True, prune=True)
+                manager.preload()
+                manager.sync_mod_tags(100, ["1.6"])
+                self.assertEqual(api.current_tag_ids, [42])
+                self.assertEqual(api.add_tag_calls, [])
+                self.assertEqual(api.patch_tag_calls, [])
+
+    def test_tag_manager_preserves_existing_group_when_source_changes_label(self) -> None:
+        api = _TagApiStub(
+            tags=[{"id": 42, "name": "v1.15.9", "group": {"id": 1, "name": "Version"}}],
+            tag_groups=[{"id": 1, "name": "Version"}, {"id": 2, "name": "Tags"}],
+        )
+        manager = self.syncer.TagManager(api, 3, 50, enabled=True, prune=True)
+        manager.preload()
+        manager.sync_mod_tags(100, ["v1.15.9"], [SourceTagGroup("Tags", ["v1.15.9"])])
+        self.assertEqual(api.current_tag_ids, [42])
+        self.assertEqual(api.patch_tag_calls, [])
+        self.assertEqual(api.add_tag_calls, [])
+
+    def test_tag_manager_keeps_legacy_tag_when_grouped_attachment_fails(self) -> None:
+        api = _TagApiStub(
+            tags=[{"id": 42, "name": "1.6", "group": {"id": 1, "name": "Version"}},
+                  {"id": 99, "name": "1.6"}],
+            current_tag_ids=[99],
+        )
+        def denied(_mod_id, _tag_id):
+            raise RuntimeError("403 Forbidden")
+        api.add_mod_tag = denied
+        manager = self.syncer.TagManager(api, 3, 50, enabled=True, prune=True)
+        manager.preload()
+        manager.sync_mod_tags(100, ["1.6"])
+        self.assertEqual(api.current_tag_ids, [99])
+        self.assertEqual(api.delete_mod_tag_calls, [])
+
     def test_tag_manager_dedupes_duplicate_tag_names_before_sync(self) -> None:
         api = _TagApiStub(tags=[], current_tag_ids=[], next_tag_id=101)
         manager = self.syncer.TagManager(

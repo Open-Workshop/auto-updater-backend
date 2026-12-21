@@ -1292,11 +1292,8 @@ class OWClient:
         payload["group_id"] = group_id
         response = self.request("patch", f"/tags/{tag_id}", json=payload)
         if not self.is_success(response):
-            logging.warning(
-                "Failed to patch tag %s: %s %s",
-                tag_id,
-                response.status_code,
-                (response.text or "")[:200],
+            raise RuntimeError(
+                f"Failed to patch tag {tag_id}: {response.status_code} {(response.text or '')[:200]}"
             )
 
     def get_mod_tags(self, mod_id: int) -> List[int]:
@@ -1325,12 +1322,9 @@ class OWClient:
     def add_mod_tag(self, mod_id: int, tag_id: int) -> None:
         response = self.request("post", f"/mods/{mod_id}/tags/{tag_id}")
         if not self.is_success(response):
-            logging.warning(
-                "Failed to add tag %s to mod %s: %s %s",
-                tag_id,
-                mod_id,
-                response.status_code,
-                (response.text or "")[:200],
+            raise RuntimeError(
+                f"Failed to add tag {tag_id} to mod {mod_id}: "
+                f"{response.status_code} {(response.text or '')[:200]}"
             )
 
     def delete_mod_tag(self, mod_id: int, tag_id: int) -> None:

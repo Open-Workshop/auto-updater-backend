@@ -175,7 +175,9 @@ class SteamMod:
                 if not group_tags:
                     continue
                 tags.extend(group_tags)
-                if group_name:
+                # Steam also wraps ordinary tags in a generic "Tags" block.
+                # Other named blocks are still valid categories.
+                if group_name and group_name.casefold() != "tags":
                     tag_groups.append(SourceTagGroup(group_name, group_tags))
         elif right_blocks:
             tag_nodes = right_blocks[0].css("a")

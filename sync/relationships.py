@@ -82,11 +82,19 @@ class TagManager:
                         tag_group_id = int(group_id)
                 if name and tag_id:
                     with self._lock:
-                        # Match by normalized tag name and cache group metadata separately,
-                        # so grouped sources can reuse the same tag ids without duplication.
-                        self._name_to_id[self._normalize_key(str(name))] = int(tag_id)
-                        self._id_to_name[int(tag_id)] = str(name)
-                        self._tag_id_to_group_id[int(tag_id)] = tag_group_id
+                        key = self._normalize_key(str(name))
+                        tag_id = int(tag_id)
+                        current = self._name_to_id.get(key)
+                        current_group = self._tag_id_to_group_id.get(current)
+                        # Prefer the existing grouped tag regardless of API order.
+                        # For equivalent rows, keep the oldest ID consistently.
+                        if current is None or (
+                            (tag_group_id is None, tag_id)
+                            < (current_group is None, current)
+                        ):
+                            self._name_to_id[key] = tag_id
+                        self._id_to_name[tag_id] = str(name)
+                        self._tag_id_to_group_id[tag_id] = tag_group_id
 
     def sync_mod_tags(
         self,
@@ -144,7 +152,12 @@ class TagManager:
                 )
             for tag_id in desired_tag_ids:
                 if tag_id not in current_tag_id_set:
-                    self.api.add_mod_tag(ow_mod_id, tag_id)
+                    try:
+                        self.api.add_mod_tag(ow_mod_id, tag_id)
+                    except (requests.RequestException, RuntimeError) as exc:
+                        OW_LOG.warning("Failed to attach tag %s to mod %s: %s", tag_id, ow_mod_id, exc)
+                        flat_ok = False
+                        continue
                     current_tag_id_set.add(tag_id)
             if self.prune and grouped_ok and flat_ok:
                 for tag_id in current_tag_ids:
@@ -205,7 +218,7 @@ class TagManager:
                     self._name_to_id[key] = tag_id
                     self._id_to_name[tag_id] = tag_name
                     self._tag_id_to_group_id[tag_id] = group_id
-                elif group_id is not None and current_group_id != group_id:
+                elif group_id is not None and current_group_id is None:
                     try:
                         self.api.patch_tag(tag_id, group_id=group_id)
                     except (requests.RequestException, RuntimeError) as exc:
@@ -215,6 +228,7 @@ class TagManager:
                             group_id,
                             exc,
                         )
+                        resolved = False
                     else:
                         self._tag_id_to_group_id[tag_id] = group_id
             desired_tag_ids.append(tag_id)

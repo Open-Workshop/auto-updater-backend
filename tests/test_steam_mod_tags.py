@@ -62,6 +62,22 @@ class SteamModTagParsingTests(unittest.TestCase):
             ],
         )
 
+    def test_generic_tags_block_is_not_a_group(self) -> None:
+        html = """
+        <div class="workshopItemTitle">Example Mod</div>
+        <div class="rightDetailsBlock">
+          <div data-panel='{"type":"PanelGroup"}' class="workshopTags">
+            <span class="workshopTagsTitle">Vehicles:</span><a>Vehicle</a>
+          </div>
+          <div class="workshopTags">
+            <span class="workshopTagsTitle">Tags:</span><a>v1.15.9</a>
+          </div>
+        </div>
+        """
+        mod = SteamMod.from_html("3641064671", html)
+        self.assertEqual(mod.tags, ["Vehicle", "v1.15.9"])
+        self.assertEqual([(g.name, g.tags) for g in mod.tag_groups], [("Vehicles", ["Vehicle"])])
+
 
 if __name__ == "__main__":
     unittest.main()
