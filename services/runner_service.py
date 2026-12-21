@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+from core.telemetry import init_telemetry
 import json
 import os
 import shutil
@@ -265,6 +266,7 @@ def run_runner() -> int:
         format="%(asctime)s %(levelname)s %(message)s",
         handlers=[logging.StreamHandler()],
     )
+    init_telemetry(service_name="auto-updater-runner")
     try:
         contract = get_parser_contract(parser_type)
     except KeyError:

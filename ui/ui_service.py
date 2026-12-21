@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import logging
+from core.telemetry import init_telemetry
 from typing import Any
 
 from aiohttp import web
@@ -93,6 +94,7 @@ def run_ui() -> int:
         format="%(asctime)s %(levelname)s %(message)s",
         handlers=[logging.StreamHandler()],
     )
+    init_telemetry(service_name="auto-updater-ui")
     settings = load_ui_settings()
     get_kube_clients()
     app = _create_app(settings)

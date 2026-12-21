@@ -1,11 +1,14 @@
+import copy
 import logging
 import os
+import re
 from contextlib import contextmanager
 from typing import Any, Iterator
 from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 
 _OTEL_READY = False
 _OTEL_ENABLED = False
+_OTEL_PROVIDERS: list[Any] = []
 
 
 class _NoopSpan:
@@ -44,9 +47,9 @@ def init_telemetry(
 
     _OTEL_READY = True
     dsn = os.environ.get("UPTRACE_DSN", "").strip()
-    if not dsn:
-        logging.info("UPTRACE_DSN is not set, OpenTelemetry is disabled")
-        _OTEL_ENABLED = False
+    endpoint = os.environ.get("OTEL_EXPORTER_OTLP_ENDPOINT", "").strip()
+    if not dsn and not endpoint:
+        logging.info("OpenTelemetry export is not configured")
         return False
 
     service_name = os.environ.get("OTEL_SERVICE_NAME", service_name).strip()
@@ -56,17 +59,20 @@ def init_telemetry(
     ).strip()
 
     try:
-        import uptrace
+        if endpoint:
+            _configure_otlp(endpoint, service_name, service_version, deployment_environment)
+        else:
+            import uptrace
 
-        uptrace.configure_opentelemetry(
-            dsn=dsn,
-            service_name=service_name,
-            service_version=service_version,
-            deployment_environment=deployment_environment,
-        )
+            uptrace.configure_opentelemetry(
+                dsn=dsn,
+                service_name=service_name,
+                service_version=service_version,
+                deployment_environment=deployment_environment,
+            )
         _instrument_http_clients()
         _OTEL_ENABLED = True
-        logging.info("OpenTelemetry is enabled and exporting to Uptrace")
+        logging.info("OpenTelemetry export enabled")
         return True
     except (ImportError, RuntimeError, ValueError, TypeError, AttributeError):
         logging.exception("Failed to initialize OpenTelemetry")
@@ -79,11 +85,70 @@ def shutdown_telemetry() -> None:
         return
 
     try:
-        import uptrace
+        if _OTEL_PROVIDERS:
+            for provider in _OTEL_PROVIDERS:
+                provider.shutdown()
+        else:
+            import uptrace
 
-        uptrace.shutdown()
+            uptrace.shutdown()
     except (ImportError, RuntimeError, ValueError, TypeError, AttributeError):
         logging.exception("Failed to shutdown OpenTelemetry cleanly")
+
+
+class _ExportLogFilter(logging.Filter):
+    def filter(self, record: logging.LogRecord) -> bool | logging.LogRecord:
+        # Avoid exporting the exporter's own errors and repetitive health probes.
+        if record.name.startswith(("opentelemetry", "urllib3")):
+            return False
+        message = record.getMessage()
+        if "kube-probe/" in message or "GET /healthz " in message:
+            return False
+        if record.exc_info:
+            message += "\n" + logging.Formatter().formatException(record.exc_info)
+        sanitized = re.sub(r'(?i)([?&](?:token|password|secret|api_key)=)[^&\s"\']+', r'\1[redacted]', message)
+        sanitized = re.sub(r'\beyJ[A-Za-z0-9_-]+\.eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+', '[redacted token]', sanitized)
+        result = copy.copy(record)
+        result.msg = sanitized[:8192]
+        result.args = ()
+        result.exc_info = None
+        result.exc_text = None
+        return result
+
+
+def _configure_otlp(endpoint: str, service_name: str, service_version: str, environment: str) -> None:
+    from opentelemetry import trace
+    from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
+    from opentelemetry.exporter.otlp.proto.http._log_exporter import OTLPLogExporter
+    from opentelemetry.sdk._logs import LoggerProvider, LoggingHandler
+    from opentelemetry.sdk._logs.export import BatchLogRecordProcessor
+    from opentelemetry.sdk.resources import Resource
+    from opentelemetry.sdk.trace import TracerProvider
+    from opentelemetry.sdk.trace.export import BatchSpanProcessor
+    from opentelemetry.sdk.trace.sampling import ParentBased, TraceIdRatioBased
+
+    attrs = {"service.name": service_name, "deployment.environment.name": environment or "production"}
+    for key, value in {
+        "service.version": service_version,
+        "service.instance.id": os.getenv("OW_POD_UID"),
+        "k8s.pod.name": os.getenv("HOSTNAME"),
+        "k8s.namespace.name": os.getenv("AUTO_UPDATER_NAMESPACE") or os.getenv("OW_INSTANCE_NAMESPACE"),
+        "ow.scraper.instance": os.getenv("OW_INSTANCE_NAME"),
+        "ow.scraper.source": os.getenv("OW_PARSER_TYPE"),
+    }.items():
+        if value:
+            attrs[key] = value
+    resource = Resource.create(attrs)
+    base = endpoint.rstrip("/")
+    tracer = TracerProvider(resource=resource, sampler=ParentBased(TraceIdRatioBased(0.1)))
+    tracer.add_span_processor(BatchSpanProcessor(OTLPSpanExporter(endpoint=base + "/v1/traces", timeout=10), max_queue_size=256, max_export_batch_size=64))
+    trace.set_tracer_provider(tracer)
+    logger = LoggerProvider(resource=resource)
+    logger.add_log_record_processor(BatchLogRecordProcessor(OTLPLogExporter(endpoint=base + "/v1/logs", timeout=10), max_queue_size=512, max_export_batch_size=128))
+    handler = LoggingHandler(level=logging.INFO, logger_provider=logger)
+    handler.addFilter(_ExportLogFilter())
+    logging.getLogger().addHandler(handler)
+    _OTEL_PROVIDERS.extend((logger, tracer))
 
 
 def _instrument_http_clients() -> None:

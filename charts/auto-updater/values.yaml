@@ -8,6 +8,9 @@ singboxImage:
   tag: v1.14.10
   pullPolicy: IfNotPresent
 
+telemetry:
+  endpoint: ""
+
 operator:
   reconcileInterval: 15
 

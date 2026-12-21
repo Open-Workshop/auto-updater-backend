@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 from urllib.parse import unquote
 from typing import Any
 
@@ -81,6 +82,13 @@ def _common_workload_env(instance: dict[str, Any], workload_id: str) -> list[dic
         _env("OW_ADMIN_HOST", "0.0.0.0"),
         _env("OW_ADMIN_PORT", "8080"),
     ]
+    endpoint = os.getenv("OTEL_EXPORTER_OTLP_ENDPOINT", "").strip()
+    if endpoint:
+        workload = get_parser_contract(model.parser_type).workloads_by_id[workload_id]
+        env.extend([
+            _env("OTEL_EXPORTER_OTLP_ENDPOINT", endpoint),
+            _env("OTEL_SERVICE_NAME", f"auto-updater-{workload.mode}"),
+        ])
     return env
 
 

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+from core.telemetry import init_telemetry
 import hashlib
 import os
 import time
@@ -316,6 +317,7 @@ def run_operator() -> int:
         format="%(asctime)s %(levelname)s %(message)s",
         handlers=[logging.StreamHandler()],
     )
+    init_telemetry(service_name="auto-updater-operator")
     try:
         get_kube_clients()
     except Exception:
