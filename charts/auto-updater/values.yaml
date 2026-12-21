@@ -14,6 +14,10 @@ operator:
 ui:
   replicas: 1
   basePath: ""
+  directRequestIntervals:
+    steam: 0
+    factorio: 0
+    runner: 0
   probes:
     timeoutSeconds: 5
   resources:
@@ -28,6 +32,7 @@ ui:
   service:
     type: ClusterIP
     port: 8080
+    nodePort: null
   ingress:
     enabled: false
     className: ""

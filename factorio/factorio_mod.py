@@ -271,13 +271,14 @@ def download_factorio_mod_archive(
         try:
             with _factorio_request(archive_url, headers={"User-Agent":"openworkshop-mirror/2.0"}, stream=True, timeout=timeout) as response:
                 if response.status_code != 200:
-                    if response.status_code >= 500 and attempt < attempts:
+                    if (response.status_code == 429 or response.status_code >= 500) and attempt < attempts:
                         FACTORIO_LOG.warning(
                             "Factorio archive request failed for %s (%s): HTTP %s",
                             mod_name,
                             version,
                             response.status_code,
                         )
+                        time.sleep(retry_backoff * (2 ** (attempt - 1)))
                         continue
                     else:
                         FACTORIO_LOG.warning(
@@ -554,7 +555,7 @@ class FactorioPortalClient:
                             FACTORIO_LOG.warning("Factorio mod not found: %s", item_id)
                             return None
                         if response.status != 200:
-                            if response.status >= 500 and attempt < attempts:
+                            if (response.status == 429 or response.status >= 500) and attempt < attempts:
                                 delay = self.retry_backoff * (2 ** (attempt - 1))
                                 FACTORIO_LOG.warning(
                                     "Retrying Factorio mod fetch for %s in %.1fs (HTTP %s)",
@@ -638,7 +639,7 @@ class FactorioPortalClient:
                                 if chosen_proxy and response.status != 200:
                                     record_proxy_request(proxy=chosen_proxy, success=False, elapsed_seconds=time.monotonic()-started, error_type=proxy_error_type(status_code=response.status))
                                 if response.status != 200:
-                                    if response.status >= 500 and attempt < attempts:
+                                    if (response.status == 429 or response.status >= 500) and attempt < attempts:
                                         delay = self.retry_backoff * (2 ** (attempt - 1))
                                         FACTORIO_LOG.warning(
                                             "Retrying Factorio image fetch for %s in %.1fs (HTTP %s)",

@@ -110,3 +110,20 @@ class ProxyPolicyTests(unittest.TestCase):
             self.allocate("steam-b", "steamcmd", "steam-workshop", "1", {}),
             ("", "", ""),
         )
+
+
+class DirectRequestLimiterTests(unittest.TestCase):
+    def test_platform_limits_are_shared_but_runner_has_own_interval(self):
+        from unittest.mock import patch
+        from ui.ui_proxy_broker import DirectRequestLimiter
+
+        limiter = DirectRequestLimiter(2, 1, 15)
+        with patch("ui.ui_proxy_broker.time.monotonic", return_value=10):
+            self.assertTrue(limiter.acquire("steam-workshop", "parser"))
+            self.assertFalse(limiter.acquire("steam-workshop", "parser"))
+            self.assertTrue(limiter.acquire("factorio", "parser"))
+            self.assertTrue(limiter.acquire("steam-workshop", "runner"))
+            self.assertFalse(limiter.acquire("steam-workshop", "runner"))
+        with patch("ui.ui_proxy_broker.time.monotonic", return_value=12):
+            self.assertTrue(limiter.acquire("steam-workshop", "parser"))
+            self.assertFalse(limiter.acquire("steam-workshop", "runner"))

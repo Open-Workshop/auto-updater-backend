@@ -74,6 +74,12 @@ spec:
               value: "8080"
             - name: OW_UI_BASE_PATH
               value: {{ .Values.ui.basePath | quote }}
+            - name: OW_DIRECT_STEAM_INTERVAL
+              value: {{ .Values.ui.directRequestIntervals.steam | quote }}
+            - name: OW_DIRECT_FACTORIO_INTERVAL
+              value: {{ .Values.ui.directRequestIntervals.factorio | quote }}
+            - name: OW_DIRECT_RUNNER_INTERVAL
+              value: {{ .Values.ui.directRequestIntervals.runner | quote }}
             {{- if .Values.ui.auth.enabled }}
             - name: OW_UI_USERNAME
               valueFrom:

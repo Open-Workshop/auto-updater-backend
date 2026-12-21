@@ -4,12 +4,49 @@ from __future__ import annotations
 
 import asyncio
 import re
+import os
+import threading
+import time
 from aiohttp import web
 from kubernetes import client
 from kubernetes.client.rest import ApiException
 from core.proxy_catalog import ProxyCatalog
 from core.instance_schema import MirrorInstanceSpecModel, get_parser_contract
 from kube.kube_client import get_instance, get_kube_clients
+
+
+class DirectRequestLimiter:
+    """Pace direct request starts for each source across all instances."""
+
+    def __init__(
+        self, steam_interval: float, factorio_interval: float, runner_interval: float
+    ):
+        self.intervals = {
+            "steam-workshop": steam_interval,
+            "factorio": factorio_interval,
+            "runner": runner_interval,
+        }
+        self.next_start: dict[str, float] = {}
+        self.lock = threading.Lock()
+
+    def acquire(self, source: str, mode: str) -> bool:
+        key = "runner" if mode == "runner" else source
+        interval = self.intervals.get(key, 0)
+        if interval <= 0:
+            return True
+        with self.lock:
+            now = time.monotonic()
+            if now < self.next_start.get(key, 0):
+                return False
+            self.next_start[key] = now + interval
+            return True
+
+
+direct_limiter = DirectRequestLimiter(
+    float(os.getenv("OW_DIRECT_STEAM_INTERVAL", "0")),
+    float(os.getenv("OW_DIRECT_FACTORIO_INTERVAL", "0")),
+    float(os.getenv("OW_DIRECT_RUNNER_INTERVAL", "0")),
+)
 
 
 def _identity(namespace: str, authorization: str):
@@ -82,7 +119,14 @@ def _apply(namespace, authorization, action, payload):
             )
         ):
             raise web.HTTPBadRequest(text="Runner configuration is required")
-        return catalog.acquire(instance, workload, source, pod, allowed, token)
+        allocation = catalog.acquire(instance, workload, source, pod, allowed, token)
+        if (
+            allocation is not None
+            and not allocation[0]
+            and not direct_limiter.acquire(source, mode)
+        ):
+            return None
+        return allocation
     raise web.HTTPNotFound()
 
 

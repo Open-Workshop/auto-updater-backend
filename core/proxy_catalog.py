@@ -463,6 +463,7 @@ class RequestProxyAllocator:
             yield ProxyAllocation("", legacy)
             return
         token = uuid.uuid4().hex
+        allocation = None
         try:
             started = time.monotonic()
             while (allocation := self._acquire(token, allowed)) is None:
@@ -472,7 +473,8 @@ class RequestProxyAllocator:
             _, name, url = allocation
             yield ProxyAllocation(name, legacy if url is None else url or None)
         finally:
-            self._release(token)
+            if allocation is None or allocation[0]:
+                self._release(token)
 
     @asynccontextmanager
     async def async_lease(self, legacy: str | None = None, *, direct: bool = False):
@@ -480,6 +482,7 @@ class RequestProxyAllocator:
             yield ProxyAllocation("", legacy)
             return
         token = uuid.uuid4().hex
+        allocation = None
         try:
             started = time.monotonic()
             while True:
@@ -497,7 +500,8 @@ class RequestProxyAllocator:
             _, name, url = allocation
             yield ProxyAllocation(name, legacy if url is None else url or None)
         finally:
-            await asyncio.to_thread(self._release, token)
+            if allocation is None or allocation[0]:
+                await asyncio.to_thread(self._release, token)
 
 
 # Workload identity is provided by the operator. Standalone parsers keep their
