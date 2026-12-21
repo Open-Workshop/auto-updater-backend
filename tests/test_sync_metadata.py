@@ -6,6 +6,8 @@ steam_mod = types.ModuleType("steam.steam_mod")
 steam_mod.SteamMod = object
 sys.modules.setdefault("steam.steam_mod", steam_mod)
 
+from unittest.mock import Mock
+
 from sync.metadata import ensure_game
 
 
@@ -86,6 +88,16 @@ class EnsureGameTests(unittest.TestCase):
         self.assertEqual(loader_calls, [])
         self.assertEqual(api.list_games_calls, [])
         self.assertEqual(api.add_game_calls, [])
+
+    def test_explicit_game_lookup_failure_does_not_create_another_game(self) -> None:
+        api = _FakeApi()
+        api.get_game = Mock(side_effect=RuntimeError("Game not found"))
+        loader = Mock()
+        with self.assertRaisesRegex(RuntimeError, "Game not found"):
+            ensure_game(api, 11, "factorio", "factorio", "english", 60, source_details_loader=loader)
+        self.assertEqual(api.list_games_calls, [])
+        self.assertEqual(api.add_game_calls, [])
+        loader.assert_not_called()
 
     def test_ensure_game_allows_string_source_id_for_non_steam(self) -> None:
         api = _FakeApi()

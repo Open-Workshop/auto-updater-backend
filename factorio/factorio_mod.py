@@ -26,7 +26,6 @@ from sync.state import SourceDependency, SourceModProtocol
 
 FACTORIO_API_BASE = "https://mods.factorio.com/api"
 FACTORIO_STORAGE_BASE = "https://mods-storage.re146.dev"
-FACTORIO_CATALOG_VERSION = "2.0"
 FACTORIO_CATALOG_PAGE_SIZE = 50
 DEFAULT_TIMEOUT = 20
 DEFAULT_IMAGE_CONCURRENCY = 6
@@ -210,7 +209,7 @@ def list_factorio_mod_names(
     page: int,
     page_size: int = FACTORIO_CATALOG_PAGE_SIZE,
     *,
-    version: str = FACTORIO_CATALOG_VERSION,
+    version: str | None = None,
     hide_deprecated: bool = True,
     timeout: int = DEFAULT_TIMEOUT,
 ) -> list[str]:
@@ -219,9 +218,10 @@ def list_factorio_mod_names(
         "page": max(1, int(page)),
         "sort": "updated_at",
         "sort_order": "desc",
-        "version": version,
         "hide_deprecated": "true" if hide_deprecated else "false",
     }
+    if version:
+        params["version"] = version
     with _factorio_request(f"{FACTORIO_API_BASE}/mods", params=params,
                            headers={"User-Agent": "openworkshop-mirror/2.0"}, timeout=timeout) as response:
         response.raise_for_status()
@@ -515,7 +515,7 @@ class FactorioPortalClient:
         page: int,
         page_size: int = FACTORIO_CATALOG_PAGE_SIZE,
         *,
-        version: str = FACTORIO_CATALOG_VERSION,
+        version: str | None = None,
         hide_deprecated: bool = True,
         timeout: int | None = None,
     ) -> list[str]:

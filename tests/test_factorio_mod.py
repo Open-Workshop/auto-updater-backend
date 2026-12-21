@@ -28,8 +28,18 @@ class FactorioModTests(unittest.TestCase):
         self.assertEqual(kwargs["params"]["page_size"], 50)
         self.assertEqual(kwargs["params"]["sort"], "updated_at")
         self.assertEqual(kwargs["params"]["sort_order"], "desc")
-        self.assertEqual(kwargs["params"]["version"], "2.0")
+        self.assertNotIn("version", kwargs["params"])
         self.assertEqual(kwargs["params"]["hide_deprecated"], "true")
+
+    def test_list_factorio_mod_names_supports_explicit_version(self) -> None:
+        response = Mock()
+        response.status_code = 200
+        response.json.return_value = {"results": []}
+        with patch("factorio.factorio_mod.requests.get", return_value=response) as get_mock:
+            list_factorio_mod_names(1, version="2.1", hide_deprecated=False)
+        params = get_mock.call_args.kwargs["params"]
+        self.assertEqual(params["version"], "2.1")
+        self.assertEqual(params["hide_deprecated"], "false")
 
     def test_factorio_mod_from_api_json_parses_live_fields(self) -> None:
         payload = {

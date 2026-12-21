@@ -105,20 +105,16 @@ def ensure_game(
         },
     ):
         if game_id:
-            try:
-                game = api.get_game(game_id)
-            except Exception as exc:
-                OW_LOG.warning("Game %s not found: %s", game_id, exc)
-            else:
-                existing_source_id = game.get("source_id")
-                if source_name == "steam" and _stringify_source_id(existing_source_id) != _stringify_source_id(source_id):
-                    OW_LOG.warning(
-                        "OW game source_id %s does not match %s source id %s",
-                        existing_source_id,
-                        source_name,
-                        source_id,
-                    )
-                return game_id
+            game = api.get_game(game_id)
+            existing_source_id = game.get("source_id")
+            if source_name == "steam" and _stringify_source_id(existing_source_id) != _stringify_source_id(source_id):
+                OW_LOG.warning(
+                    "OW game source_id %s does not match %s source id %s",
+                    existing_source_id,
+                    source_name,
+                    source_id,
+                )
+            return game_id
 
         games = api.list_games_by_source(source_name, source_id, 50)
         if games:
