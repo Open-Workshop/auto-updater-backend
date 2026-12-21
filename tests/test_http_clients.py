@@ -1,6 +1,8 @@
 import base64
 import json
 import unittest
+import tempfile
+from pathlib import Path
 from unittest.mock import ANY, Mock, patch
 
 import steam.steam_api as steam_api_module
@@ -460,6 +462,39 @@ class HttpClientTests(unittest.TestCase):
             transfer.ws_url,
             f"wss://storage.openworkshop.miskler.ru/transfer/ws/123?token={token}",
         )
+
+    def test_storage_upload_waits_for_admission_and_manager_completion(self) -> None:
+        import requests
+        client = OWClient("https://example.com", "demo", "secret", timeout=5)
+        def response(code, payload):
+            result = requests.Response()
+            result.status_code = code
+            result._content = json.dumps(payload).encode()
+            result._content_consumed = True
+            return result
+        token = _fake_token({"job_id": "job-1", "exp": 9999999999})
+        transfer = "https://storage.example.com/transfer/upload?token=" + token
+        init = _InitResponse(payload={"id": "job-1", "transfer_url": transfer})
+        with tempfile.TemporaryDirectory() as folder:
+            file = Path(folder) / "mod.zip"
+            file.write_bytes(b"archive")
+            with patch.object(client, "request", side_effect=[
+                response(200, {"status": "created"}),
+                response(200, {"status": "created"}),
+                response(200, {"status": "created"}),
+                response(200, {"status": "completed"}),
+            ]), patch("ow.ow_api.requests.post", side_effect=[
+                response(200, {"status": "waiting", "retry_interval_ms": 1000}),
+                response(200, {"status": "ready", "retry_interval_ms": 1000}),
+                response(202, {"status": "queued"}),
+            ]) as post, patch("ow.ow_api.time.sleep"):
+                result = client._upload_file_to_storage(init, file)
+        self.assertEqual(result.status_code, 200)
+        self.assertEqual([call.args[0].split("?")[0] for call in post.call_args_list], [
+            "https://storage.example.com/transfer/prepare",
+            "https://storage.example.com/transfer/prepare",
+            "https://storage.example.com/transfer/upload",
+        ])
 
     def test_storage_progress_update_uses_repack_percent_field(self) -> None:
         progress = OWClient._storage_progress_update(

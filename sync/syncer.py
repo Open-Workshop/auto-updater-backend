@@ -659,7 +659,13 @@ class ModSyncer:
             while not self.stop_requested.is_set():
                 task = self.queue.pop_ready()
                 if task is not None:
-                    self._process_ready_task(task)
+                    try:
+                        self._process_ready_task(task)
+                    except (RuntimeError, requests.RequestException) as exc:
+                        OW_LOG.exception("Failed to synchronize mod %s", task.item_id)
+                        with self._worker_error_lock:
+                            if self._worker_error is None:
+                                self._worker_error = exc
                     continue
                 if self.queue.downloader_finished():
                     break
