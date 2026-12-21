@@ -83,6 +83,14 @@ class _InitResponse:
 
 
 class HttpClientTests(unittest.TestCase):
+    def test_steam_workshop_listing_supports_current_result_links(self) -> None:
+        client = SteamClient()
+        page = '<a href="https://steamcommunity.com/sharedfiles/filedetails/?id=123">Cover</a>'
+        page += '<a href="https://steamcommunity.com/sharedfiles/filedetails/?id=123">Title</a>'
+        page += '<a href="https://steamcommunity.com/sharedfiles/filedetails/?id=456">Another mod</a>'
+        with patch.object(client, "request", return_value=_FakeResponse(200, text=page)):
+            self.assertEqual(client.fetch_workshop_page_ids_html(1, 1, "english", 5), ["123", "456"])
+
     def test_steam_client_closes_retry_response_before_retrying(self) -> None:
         client = SteamClient(policy=RetryPolicy(retries=1, backoff=0.0, request_delay=0.0))
         first = _FakeResponse(503)

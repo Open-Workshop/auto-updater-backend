@@ -233,7 +233,15 @@ class SteamClient:
         )
         if response.status_code != 200:
             return []
-        return re.findall(r"data-publishedfileid=\"(\d+)\"", response.text)
+        # Steam's current Workshop browser renders each result as two links
+        # (cover and title). Keep legacy IDs when the old layout is served.
+        ids = re.findall(r'data-publishedfileid="(\d+)"', response.text)
+        if not ids:
+            ids = re.findall(
+                r'href="https://steamcommunity\.com/sharedfiles/filedetails/\?id=(\d+)"',
+                response.text,
+            )
+        return list(dict.fromkeys(ids))
 
     @staticmethod
     def _endpoint_key(method: str, url: str) -> str:

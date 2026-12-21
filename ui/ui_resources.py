@@ -65,11 +65,11 @@ def _storage_capacity_bytes(instance: dict[str, Any], workload_id: str) -> int |
     return _storage_request_bytes(instance, workload_id)
 
 
-def _pod_persistent_disk_metrics(
+def _pod_summary_metrics(
     namespace: str,
     component_snapshots: dict[str, dict[str, Any]],
 ) -> dict[str, dict[str, int | None]]:
-    """Get PVC-backed disk metrics for pods from node stats summary."""
+    """Read resource usage from existing kubelet summaries, including PVCs."""
     pods_by_node: dict[str, set[str]] = {}
     for components in component_snapshots.values():
         for snapshot_value in components.values():
@@ -78,7 +78,7 @@ def _pod_persistent_disk_metrics(
             node_name = str(snapshot.get("nodeName") or "")
             if pod_name and node_name:
                 pods_by_node.setdefault(node_name, set()).add(pod_name)
-    disk_usage: dict[str, dict[str, int | None]] = {}
+    summary_metrics: dict[str, dict[str, int | None]] = {}
     for node_name, pod_names in pods_by_node.items():
         try:
             summary = _read_node_stats_summary(node_name)
@@ -111,12 +111,18 @@ def _pod_persistent_disk_metrics(
                 if capacity_bytes is not None:
                     total_capacity += capacity_bytes
                 found_usage = True
-            if found_usage:
-                disk_usage[pod_name] = {
-                    "usedBytes": total_used,
-                    "reportedCapacityBytes": total_capacity or None,
-                }
-    return disk_usage
+            cpu = _int_value((pod.get("cpu") or {}).get("usageNanoCores"))
+            memory = _int_value((pod.get("memory") or {}).get("workingSetBytes"))
+            network = pod.get("network") or {}
+            summary_metrics[pod_name] = {
+                "cpuMilliCores": round(cpu / 1_000_000) if cpu is not None else None,
+                "memoryBytes": memory,
+                "rxBytes": _int_value(network.get("rxBytes")),
+                "txBytes": _int_value(network.get("txBytes")),
+                "usedBytes": total_used if found_usage else None,
+                "reportedCapacityBytes": total_capacity or None,
+            }
+    return summary_metrics
 
 
 def _component_resource_metrics_for_names(
@@ -131,15 +137,16 @@ def _component_resource_metrics_for_names(
         if str(snapshot.get("podName") or "")
     }
     usage_metrics = _pod_usage_metrics(namespace, pod_names)
-    disk_usage = _pod_persistent_disk_metrics(namespace, component_snapshots)
+    summary_metrics = _pod_summary_metrics(namespace, component_snapshots)
     resources: dict[str, dict[str, dict[str, int | None]]] = {}
     for name, components in component_snapshots.items():
         resources[name] = {}
         for workload_id, snapshot_value in components.items():
             snapshot = dict(snapshot_value or {})
             pod_name = str(snapshot.get("podName") or "")
-            usage = dict(usage_metrics.get(pod_name) or {})
-            disk = dict(disk_usage.get(pod_name) or {})
+            disk = dict(summary_metrics.get(pod_name) or {})
+            usage = dict(disk)
+            usage.update({key: value for key, value in (usage_metrics.get(pod_name) or {}).items() if value is not None})
             resources[name][workload_id] = {
                 "cpuMilliCores": _int_value(usage.get("cpuMilliCores")),
                 "memoryBytes": _int_value(usage.get("memoryBytes")),
