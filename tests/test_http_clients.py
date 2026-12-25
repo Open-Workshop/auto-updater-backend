@@ -496,6 +496,65 @@ class HttpClientTests(unittest.TestCase):
             "https://storage.example.com/transfer/upload",
         ])
 
+    def test_storage_deadline_logs_job_and_last_transfer_stage(self) -> None:
+        import requests
+
+        def response(code, payload):
+            result = requests.Response()
+            result.status_code = code
+            result._content = json.dumps(payload).encode()
+            result._content_consumed = True
+            return result
+
+        job_id = "779e26d4-0dd8-410c-8a50-bd6d6706ca0e"
+        token = _fake_token({"job_id": job_id, "exp": 9999999999})
+        init = _InitResponse(payload={
+            "id": job_id,
+            "transfer_url": "https://storage.example.com/transfer/upload?token=" + token,
+        })
+        client = OWClient("https://example.com", "demo", "secret", timeout=5)
+
+        with tempfile.TemporaryDirectory() as folder:
+            file = Path(folder) / "mod.zip"
+            file.write_bytes(b"archive")
+            for admission, stage, sleeps_to_deadline in (
+                ("waiting", "storage_admission", 1),
+                ("ready", "manager_confirmation", 2),
+            ):
+                with self.subTest(stage=stage):
+                    elapsed = 0
+
+                    def sleep(_seconds):
+                        nonlocal elapsed
+                        elapsed += 7200 // sleeps_to_deadline
+
+                    with (
+                        patch.object(client, "request", return_value=response(200, {"status": "created"})),
+                        patch("ow.ow_api.requests.post", side_effect=[
+                            response(200, {"status": admission}),
+                            response(202, {"status": "queued"}),
+                        ]),
+                        patch("ow.ow_api.time.monotonic", side_effect=lambda: elapsed),
+                        patch("ow.ow_api.time.sleep", side_effect=sleep),
+                        self.assertLogs(level="WARNING") as logs,
+                    ):
+                        result = client._upload_file_to_storage(init, file)
+
+                    self.assertEqual(result.status_code, 504)
+                    self.assertEqual(len(logs.records), 1)
+                    record = logs.records[0]
+                    self.assertEqual(record.__dict__["ow.storage.job.id"], job_id)
+                    self.assertEqual(record.__dict__["ow.storage.transfer.stage"], stage)
+                    self.assertIn(f"job_id={job_id} stage={stage}", record.getMessage())
+                    self.assertIn("last_http_status=200 manager_status=created", record.getMessage())
+                    upload_status = 202 if admission == "ready" else None
+                    self.assertIn(
+                        f"admission_status={admission} upload_http_status={upload_status} "
+                        "size_bytes=7 elapsed_seconds=7200",
+                        record.getMessage(),
+                    )
+                    self.assertNotIn(token, record.getMessage())
+
     def test_storage_progress_update_uses_repack_percent_field(self) -> None:
         progress = OWClient._storage_progress_update(
             {

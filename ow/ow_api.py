@@ -12,7 +12,6 @@ from urllib.parse import parse_qsl, urlencode, urljoin, urlparse, urlunparse
 
 import requests
 
-from core.telemetry import start_span
 from core.utils import truncate
 
 _DEFAULT_LIMITS: Dict[str, int] = {
@@ -714,30 +713,60 @@ class OWClient:
             raise RuntimeError("Storage init does not contain job ID")
         path = Path(file_path)
         size = path.stat().st_size
-        deadline = time.monotonic() + _UPLOAD_QUEUE_TIMEOUT_SECONDS
+        started_at = time.monotonic()
+        deadline = started_at + _UPLOAD_QUEUE_TIMEOUT_SECONDS
         token = dict(parse_qsl(urlparse(transfer.transfer_url).query)).get("token")
         expires_at = (self._parse_transfer_token_payload(token) or {}).get("exp")
         renew_at = time.monotonic() + max(0.0, (float(expires_at) - time.time()) / 2) if expires_at else 0.0
         accepted = False
         retry_seconds = _UPLOAD_RETRY_SECONDS
         status_path = f"/uploads/{job_id}"
+        stage = "manager_status"
+        last_http_status = None
+        manager_status = None
+        admission_status = None
+        upload_http_status = None
+
+        def failure(status_code: int, reason: str) -> StorageUploadResponse:
+            elapsed = round(time.monotonic() - started_at, 1)
+            logging.warning(
+                "%s: job_id=%s stage=%s status_code=%s last_http_status=%s "
+                "manager_status=%s admission_status=%s upload_http_status=%s "
+                "size_bytes=%s elapsed_seconds=%s",
+                reason, job_id, stage, status_code, last_http_status,
+                manager_status, admission_status, upload_http_status, size, elapsed,
+                extra={
+                    "ow.storage.job.id": job_id,
+                    "ow.storage.transfer.stage": stage,
+                    "ow.storage.transfer.result_code": status_code,
+                    "ow.storage.transfer.elapsed_seconds": elapsed,
+                },
+            )
+            return StorageUploadResponse(status_code, reason, {})
 
         while time.monotonic() < deadline:
             try:
+                stage = "manager_confirmation" if accepted else "manager_status"
+                last_http_status = None
                 with self.request("get", status_path) as response:
+                    last_http_status = response.status_code
                     if response.ok:
                         status = response.json().get("status")
+                        manager_status = status
                         if status == "completed":
                             return StorageUploadResponse(200, "", {})
                         if status == "failed":
-                            return StorageUploadResponse(409, "Storage processing failed", {})
+                            return failure(409, "Storage processing failed")
                     elif response.status_code not in _UPLOAD_TRANSIENT_STATUSES:
-                        return StorageUploadResponse(response.status_code, "Upload status unavailable", {})
+                        return failure(response.status_code, "Upload status unavailable")
                 if accepted:
                     time.sleep(retry_seconds)
                     continue
                 if time.monotonic() >= renew_at:
+                    stage = "credential_renewal"
+                    last_http_status = None
                     with self.request("post", status_path + "/credential") as response:
+                        last_http_status = response.status_code
                         if response.status_code == 409:  # Manager may just have committed.
                             time.sleep(retry_seconds)
                             continue
@@ -759,7 +788,10 @@ class OWClient:
                 prepare_url = urlunparse(parsed._replace(path=parsed.path[:-len("upload")] + "prepare"))
                 # Prepare is idempotent and refreshes the same waiting ticket. This
                 # also recovers a lost POST response without sending the bytes again.
+                stage = "storage_admission"
+                last_http_status = None
                 with requests.post(prepare_url, json={"size": size}, timeout=self.timeout) as response:
+                    last_http_status = response.status_code
                     if response.status_code == 409:
                         # An upload may have completed and released its ticket between polls.
                         accepted = True
@@ -768,35 +800,40 @@ class OWClient:
                         time.sleep(retry_seconds)
                         continue
                     if not response.ok:
-                        return StorageUploadResponse(response.status_code, "Storage admission rejected", {})
+                        return failure(response.status_code, "Storage admission rejected")
                     data = response.json()
                     retry_seconds = max(1.0, min(10.0, int(data.get("retry_interval_ms", 3000)) / 1000))
                     state = data.get("status")
+                    admission_status = state
                 if state == "stored":
                     accepted = True
                     continue
                 if state == "expired":
-                    return StorageUploadResponse(409, "Storage reservation expired", {})
+                    return failure(409, "Storage reservation expired")
                 if state != "ready":
                     time.sleep(retry_seconds)
                     continue
+                stage = "storage_upload"
+                last_http_status = None
                 with path.open("rb") as handle:
                     with requests.post(transfer.transfer_url, data=handle,
                                        headers={"Content-Type": "application/octet-stream"},
                                        timeout=(self.timeout, 3600), allow_redirects=False) as response:
+                        last_http_status = response.status_code
+                        upload_http_status = response.status_code
                         if response.ok:
                             accepted = True
                         elif response.status_code not in _UPLOAD_TRANSIENT_STATUSES | {409}:
-                            return StorageUploadResponse(response.status_code, "Storage upload rejected", {})
+                            return failure(response.status_code, "Storage upload rejected")
                 # On conflict or an uncertain HTTP response, recheck the same ticket.
             except requests.HTTPError as exc:
                 if exc.response is not None and exc.response.status_code not in _UPLOAD_TRANSIENT_STATUSES:
-                    return StorageUploadResponse(exc.response.status_code, "Upload credentials unavailable", {})
+                    return failure(exc.response.status_code, "Upload credentials unavailable")
                 logging.warning("Storage transfer %s temporarily unavailable (%s)", job_id, type(exc).__name__)
             except requests.RequestException as exc:
                 logging.warning("Storage transfer %s temporarily unavailable (%s)", job_id, type(exc).__name__)
             time.sleep(retry_seconds)
-        return StorageUploadResponse(504, "Storage transfer did not finish within the deadline", {})
+        return failure(504, "Storage transfer did not finish within the deadline")
 
     def _find_mod_by_source_with_wait(
         self,
