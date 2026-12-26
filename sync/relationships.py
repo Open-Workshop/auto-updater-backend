@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import threading
+import unicodedata
 from typing import Any, Callable, Dict, List, Optional
 
 import requests
@@ -12,6 +13,9 @@ from sync.state import SourceDependency, SourceTagGroup
 
 
 class TagManager:
+    # IDs are positive. Ambiguous source text must never select an arbitrary language.
+    _AMBIGUOUS = 0
+
     def __init__(
         self,
         api: ApiClient,
@@ -53,6 +57,13 @@ class TagManager:
             lock=self._lock,
         )
 
+    @classmethod
+    def _index_names(cls, index: Dict[str, int], item: dict, ident: int) -> None:
+        for text in (item["name"], *(item.get("translations") or {}).values()):
+            key = cls._normalize_key(text)
+            if key:
+                index[key] = ident if index.get(key, ident) == ident else cls._AMBIGUOUS
+
     def preload(self) -> None:
         if not self.enabled:
             return
@@ -66,7 +77,7 @@ class TagManager:
             for group in self.api.list_tag_groups(self.game_id, self.page_size):
                 if group.get("name") and group.get("id") is not None:
                     with self._lock:
-                        self._group_name_to_id[self._normalize_key(str(group["name"]))] = int(group["id"])
+                        self._index_names(self._group_name_to_id, group, int(group["id"]))
             for tag in self.api.list_tags(self.game_id, self.page_size, include=["group"]):
                 name = tag.get("name") or tag.get("tag_name")
                 tag_id = tag.get("id") or tag.get("tag_id")
@@ -77,7 +88,7 @@ class TagManager:
                     group_id = group.get("id") or group.get("group_id")
                     if group_name and group_id is not None:
                         with self._lock:
-                            self._group_name_to_id[self._normalize_key(str(group_name))] = int(group_id)
+                            self._index_names(self._group_name_to_id, {**group, "name": group_name}, int(group_id))
                     if group_id is not None:
                         tag_group_id = int(group_id)
                 if name and tag_id:
@@ -88,7 +99,9 @@ class TagManager:
                         current_group = self._tag_id_to_group_id.get(current)
                         # Prefer the existing grouped tag regardless of API order.
                         # For equivalent rows, keep the oldest ID consistently.
-                        if current is None or (
+                        if tag.get("language"):
+                            self._index_names(self._name_to_id, tag, tag_id)
+                        elif current is None or (
                             (tag_group_id is None, tag_id)
                             < (current_group is None, current)
                         ):
@@ -111,8 +124,8 @@ class TagManager:
             for tag_group in normalized_groups
             for tag_name in tag_group.tags
         )
-        grouped_tag_name_set = {name.lower() for name in grouped_tag_names}
-        tag_names = [name for name in tag_names if name.lower() not in grouped_tag_name_set]
+        grouped_tag_name_set = {self._normalize_key(name) for name in grouped_tag_names}
+        tag_names = [name for name in tag_names if self._normalize_key(name) not in grouped_tag_name_set]
         with start_span(
             "tags.sync",
             {
@@ -188,6 +201,9 @@ class TagManager:
             return None
         with self._lock:
             group_id = self._group_name_to_id.get(key)
+            if group_id == self._AMBIGUOUS:
+                OW_LOG.warning("Ambiguous tag group across languages: %s", group_name)
+                return None
             if group_id is not None:
                 return group_id
             try:
@@ -207,6 +223,10 @@ class TagManager:
                 continue
             with self._lock:
                 tag_id = self._name_to_id.get(key)
+                if tag_id == self._AMBIGUOUS:
+                    OW_LOG.warning("Ambiguous tag across languages: %s", tag_name)
+                    resolved = False
+                    continue
                 current_group_id = self._tag_id_to_group_id.get(tag_id) if tag_id else None
                 if not tag_id:
                     try:
@@ -242,7 +262,7 @@ class TagManager:
             rendered = str(tag_name or "").strip()
             if not rendered:
                 continue
-            key = rendered.lower()
+            key = TagManager._normalize_key(rendered)
             if key in seen:
                 continue
             seen.add(key)
@@ -251,7 +271,7 @@ class TagManager:
 
     @staticmethod
     def _normalize_key(value: str) -> str:
-        return str(value or "").strip().lower()
+        return unicodedata.normalize("NFC", " ".join(str(value or "").split()).casefold())
 
     @staticmethod
     def _normalize_tag_groups(

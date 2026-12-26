@@ -258,6 +258,35 @@ class SyncerPipelineTests(unittest.TestCase):
         self.assertEqual(api.add_mod_tag_calls, [])
         self.assertEqual(api.delete_mod_tag_calls, [])
 
+    def test_translated_tag_and_group_keep_their_ids(self) -> None:
+        group = {"id": 2, "name": "Version", "language": "en", "translations": {"zh": "版本"}}
+        tag = {"id": 4, "name": "Translation", "language": "en",
+               "translations": {"ru": "Перевод"}, "group": group}
+        api = _TagApiStub(tags=[tag], tag_groups=[group])
+        manager = self.syncer.TagManager(api, 3, 50, enabled=True, prune=True)
+        manager.preload()
+        manager.sync_mod_tags(100, [], [SourceTagGroup("版本", ["ПЕРЕВОД"])])
+        self.assertEqual(api.current_tag_ids, [4])
+        self.assertEqual(api.add_tag_group_calls, [])
+        self.assertEqual(api.add_tag_calls, [])
+
+    def test_ambiguous_names_do_not_attach_or_prune(self) -> None:
+        names = [{"id": 1, "name": "A", "language": "en"},
+                 {"id": 2, "name": "a", "language": "ru"}]
+        for grouped in (False, True):
+            with self.subTest(grouped=grouped):
+                api = _TagApiStub(tags=[] if grouped else names,
+                                  tag_groups=names if grouped else [], current_tag_ids=[11])
+                manager = self.syncer.TagManager(api, 3, 50, enabled=True, prune=True)
+                manager.preload()
+                if grouped:
+                    manager.sync_mod_tags(100, [], [SourceTagGroup("A", ["1.6"])])
+                else:
+                    manager.sync_mod_tags(100, ["A"])
+                self.assertEqual(api.current_tag_ids, [11])
+                self.assertEqual(api.add_tag_calls, [])
+                self.assertEqual(api.add_tag_group_calls, [])
+
     def test_tag_manager_prefers_grouped_duplicate_in_any_api_order(self) -> None:
         grouped = {"id": 42, "name": "1.6", "group": {"id": 1, "name": "Version"}}
         flat = {"id": 99, "name": "1.6"}

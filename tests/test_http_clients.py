@@ -105,6 +105,18 @@ class HttpClientTests(unittest.TestCase):
         self.assertTrue(first.closed)
         self.assertFalse(second.closed)
 
+    def test_new_tag_names_are_shared_and_move_preserves_translations(self) -> None:
+        client = OWClient("https://example.com", "demo", "secret", timeout=5)
+        response = Mock(status_code=201)
+        response.json.return_value = {"id": 42}
+        with patch.object(client, "request", return_value=response) as request:
+            self.assertEqual(client.add_tag_group("Version", game_id=2), 42)
+            self.assertEqual(request.call_args.kwargs["json"]["language"], "all")
+            self.assertEqual(client.add_tag("1.6", game_id=2, group_id=42), 42)
+            self.assertEqual(request.call_args.kwargs["json"]["language"], "all")
+            client.patch_tag(42, group_id=1)
+            self.assertEqual(request.call_args.kwargs["json"], {"group_id": 1})
+
     def test_ow_client_closes_retry_response_before_retrying(self) -> None:
         client = OWClient("https://example.com", "demo", "secret", timeout=5, retries=1, retry_backoff=0.0)
         first = _FakeResponse(503)

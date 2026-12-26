@@ -1123,7 +1123,7 @@ class OWClient:
         return [item for item in list_all_pages(fetch) if isinstance(item, dict)]
 
     def add_tag(self, name: str, *, game_id: int, group_id: int | None = None) -> int:
-        payload: Dict[str, Any] = {"name": self.limits.limit_tag_name(name), "game_id": game_id}
+        payload: Dict[str, Any] = {"name": self.limits.limit_tag_name(name), "game_id": game_id, "language": "all"}
         if group_id is not None:
             payload["group_id"] = int(group_id)
         response = self.request(
@@ -1144,7 +1144,7 @@ class OWClient:
         response = self.request(
             "post",
             "/tag-groups",
-            json={"name": self.limits.limit_tag_name(name), "game_id": game_id},
+            json={"name": self.limits.limit_tag_name(name), "game_id": game_id, "language": "all"},
         )
         if not self.is_success(response):
             raise RuntimeError(
