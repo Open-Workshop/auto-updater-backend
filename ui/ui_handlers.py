@@ -2,12 +2,13 @@
 from __future__ import annotations
 
 import asyncio
+import hmac
 import logging
 from typing import Any
-from urllib.parse import quote, urlencode
+from urllib.parse import quote, urlencode, urlsplit
 
 import requests
-from aiohttp import web
+from aiohttp import BasicAuth, web
 from kubernetes.client.rest import ApiException
 from kubernetes import config
 
@@ -41,6 +42,7 @@ from kube.mirror_instance import (
     parser_service_url,
 )
 from kube.kube_resources import build_runner_config_secret
+from kube.workload_auth import SYNC_TOKEN, authorization_header
 from ui.ui_assets import STATIC_DIR
 from ui.ui_common import UISettings, _bool_from_form, _url
 from ui.ui_forms import (
@@ -70,6 +72,7 @@ from ui.ui_pages import (
     _proxy_stats_detail_page,
     _proxy_stats_page,
 )
+from ui.ui_proxy_broker import proxy_broker
 from ui.ui_proxy_stats import _load_proxy_detail, _load_proxy_statistics
 from core.proxy_stats import DEFAULT_PROXY_WINDOW_SPEC, PROXY_WINDOW_PRESETS, parse_proxy_window_spec
 
@@ -560,12 +563,18 @@ async def sync_now(request: web.Request) -> web.StreamResponse:
     return_path = str(form.get("return_path", "")).strip() if form else ""
     redirect_path = return_path or f"/instances/{quote(name)}?tab=overview"
     try:
-        response = await _run_blocking(requests.post, url, timeout=5)
-        response.raise_for_status()
-    except requests.RequestException as exc:
+        headers = await _run_blocking(authorization_header, SYNC_TOKEN)
+        with await _run_blocking(
+            requests.post, url, headers=headers, allow_redirects=False, timeout=8
+        ) as response:
+            if response.status_code != 200:
+                raise requests.HTTPError(f"Parser returned HTTP {response.status_code}")
+    except OSError as exc:
+        logging.warning("Could not request synchronization for %s: %s", name, exc)
+        message = "Could not request synchronization"
         if _wants_json(request):
-            return _json_response(f"Sync now failed: {exc}", kind="error", status=502)
-        raise _flash_redirect(settings, redirect_path, f"Sync now failed: {exc}", "error")
+            return _json_response(message, kind="error", status=502)
+        raise _flash_redirect(settings, redirect_path, message, "error")
     return _action_response(
         request,
         settings,
@@ -619,30 +628,39 @@ async def delete_instance_route(request: web.Request) -> web.StreamResponse:
     )
 
 
+def _matches_origin(origin: str, host: str) -> bool:
+    try:
+        parsed = urlsplit(origin)
+    except ValueError:
+        return False
+    return parsed.scheme in {"http", "https"} and parsed.netloc.lower() == host.lower()
+
+
 @web.middleware
 async def _basic_auth(request: web.Request, handler: Any) -> web.StreamResponse:
     """Basic authentication middleware."""
-    import base64
-    import hmac
-    
     settings: UISettings = request.app["settings"]
     if request.path in _public_health_paths(settings):
         return await handler(request)
-    if request.path.startswith("/internal/proxy/"):
+    if request.match_info.handler is proxy_broker:
         return await handler(request)
-    if not settings.username:
-        return await handler(request)
-    header = request.headers.get("Authorization", "")
-    if header.startswith("Basic "):
+    if settings.username and settings.password:
         try:
-            decoded = base64.b64decode(header[6:]).decode("utf-8")
-        except Exception:
-            decoded = ""
-        username, _, password = decoded.partition(":")
-        if hmac.compare_digest(username, settings.username) and hmac.compare_digest(password, settings.password):
-            return await handler(request)
+            auth = BasicAuth.decode(request.headers.get("Authorization", ""), encoding="utf-8")
+        except ValueError:
+            pass
+        else:
+            if hmac.compare_digest(auth.login.encode(), settings.username.encode()) and hmac.compare_digest(
+                auth.password.encode(), settings.password.encode()
+            ):
+                if request.method == "POST":
+                    origin = request.headers.get("Origin")
+                    cross_site = request.headers.get("Sec-Fetch-Site") in {"cross-site", "same-site"}
+                    if cross_site or (origin is not None and not _matches_origin(origin, request.host)):
+                        raise web.HTTPForbidden()
+                return await handler(request)
     return web.Response(
         status=401,
         text="authentication required",
-        headers={"WWW-Authenticate": 'Basic realm="auto-updater"'},
+        headers={"WWW-Authenticate": 'Basic realm="auto-updater", charset="UTF-8"'},
     )

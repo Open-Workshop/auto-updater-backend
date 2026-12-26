@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import logging
 from core.telemetry import init_telemetry
 import json
@@ -10,6 +11,8 @@ from pathlib import Path
 from aiohttp import web
 
 from core.instance_schema import default_parser_type, get_parser_contract
+from kube.mirror_instance import parser_name
+from kube.workload_auth import ARCHIVE_AUDIENCE, require_workload
 from steam.depot_downloader import download_mod_archive
 from core.proxy_catalog import allocator
 import requests
@@ -179,8 +182,25 @@ async def _archive_done(request: web.Request) -> web.Response:
     return web.json_response({"cleaned": cleaned})
 
 
+@web.middleware
+async def _authorize_parser(request: web.Request, handler):
+    if request.method == "POST":
+        instance = os.environ.get("OW_INSTANCE_NAME", "").strip()
+        if not instance:
+            raise web.HTTPServiceUnavailable(text="Runner instance is unavailable")
+        await asyncio.to_thread(
+            require_workload,
+            request.headers.get("Authorization", ""),
+            namespace=os.environ.get("OW_INSTANCE_NAMESPACE", "").strip(),
+            service_account="auto-updater-parser",
+            audience=ARCHIVE_AUDIENCE,
+            pod_name=f"{parser_name(instance, _parser_type_from_env())}-0",
+        )
+    return await handler(request)
+
+
 def _create_app() -> web.Application:
-    app = web.Application()
+    app = web.Application(middlewares=[_authorize_parser])
     app["loop"] = None
     app.router.add_get("/healthz", _healthz)
     app.router.add_get("/api/v1/proxy-stats", _proxy_stats)
@@ -189,8 +209,6 @@ def _create_app() -> web.Application:
     app.router.add_post("/api/v1/archive/done", _archive_done)
 
     async def on_startup(application: web.Application) -> None:
-        import asyncio
-
         application["loop"] = asyncio.get_running_loop()
 
     app.on_startup.append(on_startup)

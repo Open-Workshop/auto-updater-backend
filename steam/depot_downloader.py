@@ -10,6 +10,7 @@ import requests
 
 from core.utils import ensure_dir
 from core.utils import has_files, zip_directory
+from kube.workload_auth import ARCHIVE_TOKEN, authorization_header
 
 
 @dataclass(frozen=True)
@@ -245,6 +246,8 @@ def _download_remote_archive(
         response = requests.post(
             endpoint,
             json={"appId": app_id, "workshopId": workshop_id},
+            headers=authorization_header(ARCHIVE_TOKEN),
+            allow_redirects=False,
             timeout=(15, 1800),
             stream=True,
         )
@@ -261,7 +264,7 @@ def _download_remote_archive(
             return SteamDownloadResult(
                 False,
                 reason=reason,
-                retryable=bool(payload.get("retryable", False)),
+                retryable=response.status_code in {401, 503} or bool(payload.get("retryable", False)),
                 diagnostics=str(diagnostics) if diagnostics else None,
             )
         
@@ -274,7 +277,7 @@ def _download_remote_archive(
         temp_path.replace(dest_zip)
         return SteamDownloadResult(True, archive_path=dest_zip)
     
-    except requests.RequestException as exc:
+    except OSError as exc:
         return SteamDownloadResult(False, reason=str(exc), retryable=True)
     
     finally:

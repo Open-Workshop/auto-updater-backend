@@ -570,6 +570,23 @@ class UIDashboardTests(unittest.IsolatedAsyncioTestCase):
     async def asyncTearDown(self) -> None:
         self.env.stop()
 
+    async def test_control_routes_require_credentials_when_configuration_is_empty(self) -> None:
+        with patch.dict("os.environ", {"OW_UI_USERNAME": "", "OW_UI_PASSWORD": ""}):
+            app = _create_app(load_ui_settings())
+        async with TestClient(TestServer(app)) as client:
+            response = await client.post("/auto-updater/instances/demo/sync")
+            self.assertEqual(response.status, 401)
+            self.assertEqual((await client.get("/auto-updater/healthz")).status, 200)
+
+    async def test_same_account_cannot_submit_ui_actions_from_another_origin(self) -> None:
+        app = _create_app(load_ui_settings())
+        async with TestClient(TestServer(app)) as client:
+            response = await client.post(
+                "/auto-updater/instances/demo/sync",
+                headers={**_auth_headers(), "Origin": "https://other.example"},
+            )
+            self.assertEqual(response.status, 403)
+
     async def test_dashboard_accepts_trailing_slash_under_base_path(self) -> None:
         with patch("ui.ui_handlers._load_instance_summaries", return_value=[]):
             app = _create_app(load_ui_settings())

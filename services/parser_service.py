@@ -14,6 +14,7 @@ from core.instance_schema import default_parser_type, iter_sync_env_items, load_
 from core.parser_registry import get_parser_contract
 from kube.kube_client import get_instance, merge_instance_status, read_secret_value
 from kube.mirror_instance import normalize_instance, runner_service_url
+from kube.workload_auth import SYNC_AUDIENCE, require_workload
 from core.log_tags import parser_log_handler
 from ow.ow_api import ApiClient, load_api_limits, ow_get_game
 from steam.steam_api import (
@@ -585,6 +586,13 @@ async def _proxy_stats_detail(request: web.Request) -> web.Response:
 
 async def _sync(request: web.Request) -> web.Response:
     runtime: ParserRuntime = request.app["runtime"]
+    await asyncio.to_thread(
+        require_workload,
+        request.headers.get("Authorization", ""),
+        namespace=runtime.cfg.instance_namespace,
+        service_account="auto-updater-ui",
+        audience=SYNC_AUDIENCE,
+    )
     runtime.request_sync()
     return web.json_response({"accepted": True})
 

@@ -61,9 +61,21 @@ spec:
         app.kubernetes.io/component: ui
     spec:
       serviceAccountName: auto-updater-ui
+      volumes:
+        - name: workload-auth
+          projected:
+            sources:
+              - serviceAccountToken:
+                  audience: open-workshop:parser-sync
+                  expirationSeconds: 600
+                  path: sync
       containers:
         - name: ui
           image: {{ include "auto-updater.image" . }}
+          volumeMounts:
+            - name: workload-auth
+              mountPath: /var/run/ow/workload-auth
+              readOnly: true
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           args: ["ui"]
           ports:
@@ -92,7 +104,9 @@ spec:
               value: {{ .Values.ui.directRequestIntervals.factorio | quote }}
             - name: OW_DIRECT_RUNNER_INTERVAL
               value: {{ .Values.ui.directRequestIntervals.runner | quote }}
-            {{- if .Values.ui.auth.enabled }}
+            {{- if not .Values.ui.auth.enabled }}
+            {{- fail "ui.auth.enabled must be true for the control panel" }}
+            {{- end }}
             - name: OW_UI_USERNAME
               valueFrom:
                 secretKeyRef:
@@ -103,7 +117,6 @@ spec:
                 secretKeyRef:
                   name: {{ .Values.ui.auth.existingSecret | default "auto-updater-ui-auth" }}
                   key: password
-            {{- end }}
           readinessProbe:
             httpGet:
               path: {{ printf "%s/healthz" (trimSuffix "/" .Values.ui.basePath) | quote }}

@@ -52,3 +52,18 @@ roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: ClusterRole
   name: auto-updater-ui-node-proxy
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: auto-updater-workload-token-review
+subjects:
+  {{- range list "ui" "parser" "runner" }}
+  - kind: ServiceAccount
+    name: auto-updater-{{ . }}
+    namespace: {{ $.Release.Namespace }}
+  {{- end }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: auto-updater-workload-token-review

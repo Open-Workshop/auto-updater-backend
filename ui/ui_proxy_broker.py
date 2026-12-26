@@ -8,11 +8,11 @@ import os
 import threading
 import time
 from aiohttp import web
-from kubernetes import client
 from kubernetes.client.rest import ApiException
 from core.proxy_catalog import ProxyCatalog
 from core.instance_schema import MirrorInstanceSpecModel, get_parser_contract
 from kube.kube_client import get_instance, get_kube_clients
+from kube.workload_auth import review_token
 
 
 class DirectRequestLimiter:
@@ -50,22 +50,8 @@ direct_limiter = DirectRequestLimiter(
 
 
 def _identity(namespace: str, authorization: str):
-    prefix, _, token = authorization.partition(" ")
-    if prefix != "Bearer" or not token:
-        raise web.HTTPUnauthorized()
+    user = review_token(authorization)
     kube = get_kube_clients()
-    review = client.AuthenticationV1Api(kube.api_client).create_token_review(
-        {
-            "apiVersion": "authentication.k8s.io/v1",
-            "kind": "TokenReview",
-            "spec": {"token": token},
-        },
-        _request_timeout=5,
-    )
-    status = review.status
-    if not status.authenticated or not status.user:
-        raise web.HTTPUnauthorized()
-    user = status.user
     if user.username not in {
         f"system:serviceaccount:{namespace}:auto-updater-parser",
         f"system:serviceaccount:{namespace}:auto-updater-runner",

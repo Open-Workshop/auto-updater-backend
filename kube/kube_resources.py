@@ -13,6 +13,7 @@ from core.instance_schema import (
 from core.parser_registry import parser_workload_id
 from core.http_utils import ParsedProxy, parse_proxy_url
 from core.proxy_catalog import proxy_fingerprint
+from kube.workload_auth import ARCHIVE_AUDIENCE, ARCHIVE_TOKEN, TOKEN_DIRECTORY
 from kube.mirror_instance import (
     common_labels,
     from_instance_dict,
@@ -355,6 +356,18 @@ def build_workload_statefulset(
             {"name": "credentials", "mountPath": "/var/run/ow/credentials", "readOnly": True}
         )
         volumes = [{"name": "credentials", "secret": {"secretName": model.credentials_secret_ref}}]
+        if any(other.mode == "runner" for other in contract.workloads):
+            volumes.append({
+                "name": "workload-auth",
+                "projected": {"sources": [{"serviceAccountToken": {
+                    "audience": ARCHIVE_AUDIENCE,
+                    "expirationSeconds": 600,
+                    "path": ARCHIVE_TOKEN.name,
+                }}]},
+            })
+            container["volumeMounts"].append(
+                {"name": "workload-auth", "mountPath": str(TOKEN_DIRECTORY), "readOnly": True}
+            )
         proxy_ref = model.parser_secret_refs.get("parserProxyPoolSecretRef")
         if proxy_ref:
             volumes.append({"name": "legacy-proxies", "secret": {"secretName": proxy_ref, "optional": True}})

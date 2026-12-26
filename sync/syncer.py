@@ -22,6 +22,7 @@ from factorio.factorio_mod import (
     download_factorio_mod_archive,
     list_factorio_mod_names,
 )
+from kube.workload_auth import ARCHIVE_TOKEN, authorization_header
 from ow.bbcode import markdown_to_bbcode
 from ow.ow_api import ApiClient
 from steam.depot_downloader import download_mod_archive
@@ -206,10 +207,13 @@ class SteamWorkshopSyncAdapter:
             response = requests.post(
                 endpoint,
                 json={"appId": source_id, "workshopId": int(item_id)},
+                headers=authorization_header(ARCHIVE_TOKEN),
+                allow_redirects=False,
                 timeout=10,
             )
-            response.raise_for_status()
-        except requests.RequestException as exc:
+            if response.status_code != 200:
+                raise requests.HTTPError(f"Runner returned HTTP {response.status_code}")
+        except OSError as exc:
             details = ""
             if response is not None:
                 details = f" status={response.status_code} body={(response.text or '')[:200]!r}"
