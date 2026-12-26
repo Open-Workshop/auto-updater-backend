@@ -5,6 +5,7 @@ import types
 import unittest
 from contextlib import nullcontext
 from pathlib import Path
+from unittest.mock import Mock, patch
 
 from sync.state import SourceTagGroup
 
@@ -59,12 +60,26 @@ def _install_syncer_stubs() -> None:
 
 
 def _load_syncer_module():
-    _install_syncer_stubs()
-    sys.modules.pop("sync.syncer", None)
-    return importlib.import_module("sync.syncer")
+    # Load the Factorio adapter before substituting the Steam test doubles.
+    importlib.import_module("factorio.factorio_mod")
+    with patch.dict(sys.modules):
+        sys.modules.pop("sync.syncer", None)
+        sys.modules.pop("sync.relationships", None)
+        sys.modules.pop("sync.resources", None)
+        sys.modules.pop("sync.support", None)
+        _install_syncer_stubs()
+        return importlib.import_module("sync.syncer")
 
 
 class _FakeApi:
+    user_id = 25
+
+    def is_mod_author(self, mod):
+        return str(self.user_id) in mod.get("authors", {})
+
+    def can_sync_mod(self, mod_id):
+        return True
+
     @staticmethod
     def limit_mod_fields(title: str, short_desc: str, description: str):
         return title, short_desc, description
@@ -210,7 +225,8 @@ class SyncerPipelineTests(unittest.TestCase):
         syncer._clear_local_caches = lambda _reason: None
         syncer.tag_manager.preload = lambda: None
         syncer._create_lookup_api = lambda: types.SimpleNamespace(
-            session=types.SimpleNamespace(close=lambda: None)
+            session=types.SimpleNamespace(close=lambda: None),
+            is_mod_author=syncer.api.is_mod_author,
         )
         return syncer
 
@@ -436,7 +452,7 @@ class SyncerPipelineTests(unittest.TestCase):
         syncer.queue.enqueue_ready = enqueue_ready
         syncer._fetch_next_page = fetch_next_page
         syncer._fetch_existing_ow_mods = lambda ids: {
-            str(item_id): {"id": int(item_id), "source_id": int(item_id)}
+            str(item_id): {"id": int(item_id), "source_id": int(item_id), "authors": {"25": {"owner": True}}}
             for item_id in ids
         }
         syncer.mod_loader.load_batch = lambda ids: {
@@ -485,7 +501,7 @@ class SyncerPipelineTests(unittest.TestCase):
 
         syncer._fetch_next_page = fetch_next_page
         syncer._fetch_existing_ow_mods = lambda ids: {
-            str(item_id): {"id": int(item_id), "source_id": int(item_id)}
+            str(item_id): {"id": int(item_id), "source_id": int(item_id), "authors": {"25": {"owner": True}}}
             for item_id in ids
         }
         syncer.mod_loader.load_batch = lambda ids: {
@@ -543,7 +559,7 @@ class SyncerPipelineTests(unittest.TestCase):
 
         syncer._fetch_next_page = fetch_next_page
         syncer._fetch_existing_ow_mods = lambda ids: {
-            str(item_id): {"id": int(item_id), "source_id": int(item_id)}
+            str(item_id): {"id": int(item_id), "source_id": int(item_id), "authors": {"25": {"owner": True}}}
             for item_id in ids
         }
         syncer.mod_loader.load_batch = lambda ids: {
@@ -605,7 +621,7 @@ class SyncerPipelineTests(unittest.TestCase):
 
         syncer._fetch_next_page = fetch_next_page
         syncer._fetch_existing_ow_mods = lambda ids: {
-            str(item_id): {"id": int(item_id), "source_id": int(item_id)}
+            str(item_id): {"id": int(item_id), "source_id": int(item_id), "authors": {"25": {"owner": True}}}
             for item_id in ids
         }
         syncer.mod_loader.load_batch = lambda ids: {
@@ -768,7 +784,7 @@ class SyncerPipelineTests(unittest.TestCase):
         syncer = self._make_syncer(parser_type="factorio")
         recorded: dict[str, object] = {}
 
-        class ApiStub:
+        class ApiStub(_FakeApi):
             def upsert_mod_with_file(
                 self,
                 name,
@@ -876,7 +892,7 @@ class SyncerPipelineTests(unittest.TestCase):
         syncer = self._make_syncer()
         recorded: dict[str, object] = {}
 
-        class ApiStub:
+        class ApiStub(_FakeApi):
             def upsert_mod_with_file(
                 self,
                 name,
@@ -910,11 +926,63 @@ class SyncerPipelineTests(unittest.TestCase):
         self.assertEqual(recorded["source_id"], "42")
         self.assertEqual(recorded["existing_id"], 42)
 
+    def test_foreign_mod_never_enters_download_or_update_queues(self) -> None:
+        syncer = self._make_syncer()
+        syncer._fetch_existing_ow_mods = Mock(return_value={
+            "42": {"id": 42, "source_id": "42", "authors": {"31": {"owner": True}}},
+        })
+        syncer.mod_loader.load_batch = Mock()
+
+        syncer._process_metadata_batch(["42"])
+
+        syncer.mod_loader.load_batch.assert_not_called()
+        self.assertEqual(syncer.queue.downstream_backlog(), 0)
+
+    def test_lost_authorship_stops_metadata_and_related_updates(self) -> None:
+        syncer = self._make_syncer()
+        syncer._worker_api = Mock(return_value=Mock(edit_mod=Mock(return_value=False)))
+        tag_manager = Mock()
+        dependency_manager = Mock()
+        conflict_manager = Mock()
+        resource_syncer = Mock()
+        syncer._worker_tag_manager = Mock(return_value=tag_manager)
+        syncer._worker_dependency_manager = Mock(return_value=dependency_manager)
+        syncer._worker_conflict_manager = Mock(return_value=conflict_manager)
+        syncer._worker_resource_syncer = Mock(return_value=resource_syncer)
+
+        syncer._process_metadata_update("42", self._payload("42"))
+
+        for manager in (tag_manager, dependency_manager, conflict_manager, resource_syncer):
+            self.assertEqual(manager.mock_calls, [])
+
+    def test_pending_dependency_is_not_applied_after_authorship_is_removed(self) -> None:
+        api = Mock()
+        api.get_mod_dependency_links.return_value = []
+        api.can_sync_mod.return_value = False
+        manager = self.syncer.DependencyManager(
+            api,
+            enabled=True,
+            prune=True,
+            scrape_required_items=True,
+            enqueue_metadata=Mock(),
+            lookup_mod=lambda _source: {"id": 11},
+            pending_dependency_links={
+                42: {"deps": [self.syncer.SourceDependency("required-mod")], "deps_ok": True},
+            },
+        )
+
+        manager.retry_pending()
+
+        api.can_sync_mod.assert_called_once_with(42)
+        api.upsert_mod_dependency.assert_not_called()
+        api.delete_mod_dependency.assert_not_called()
+        self.assertEqual(manager.pending_dependency_links, {})
+
     def test_file_update_preserves_string_source_id(self) -> None:
         syncer = self._make_syncer()
         recorded: dict[str, object] = {}
 
-        class ApiStub:
+        class ApiStub(_FakeApi):
             def upsert_mod_with_file(
                 self,
                 name,

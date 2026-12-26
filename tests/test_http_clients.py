@@ -132,9 +132,11 @@ class HttpClientTests(unittest.TestCase):
 
     def test_ow_client_login_accepts_created_session(self) -> None:
         client = OWClient("https://example.com", "demo", "secret", timeout=5, retries=0, retry_backoff=0.0)
-        client.session = _FakeSession([_FakeResponse(201, payload={"ok": True})])
+        client.session = _FakeSession([_FakeResponse(201, payload={"user_id": 25})])
 
         client.login()
+
+        self.assertEqual(client.user_id, 25)
 
     def test_ow_client_login_rejects_non_success_statuses(self) -> None:
         client = OWClient("https://example.com", "demo", "secret", timeout=5, retries=0, retry_backoff=0.0)
@@ -142,6 +144,14 @@ class HttpClientTests(unittest.TestCase):
 
         with self.assertRaisesRegex(RuntimeError, r"Login failed: 400 bad request"):
             client.login()
+
+    def test_ow_client_login_requires_authenticated_user_id(self) -> None:
+        client = OWClient("https://example.com", "demo", "secret", timeout=5)
+        client.session = _FakeSession([_FakeResponse(201, payload={})])
+
+        with self.assertRaisesRegex(RuntimeError, "valid user_id"):
+            client.login()
+        self.assertIsNone(client.user_id)
 
     def test_ow_client_finds_mod_by_source_using_manager_filters(self) -> None:
         client = OWClient("https://example.com", "demo", "secret", timeout=5, retries=0, retry_backoff=0.0)
@@ -171,7 +181,7 @@ class HttpClientTests(unittest.TestCase):
         self.assertEqual(url, "https://example.com/mods")
         self.assertEqual(kwargs["params"]["sources"], ["steam"])
         self.assertEqual(kwargs["params"]["source_ids"], [294100])
-        self.assertEqual(kwargs["params"]["include"], ["dates"])
+        self.assertEqual(kwargs["params"]["include"], ["dates", "authors"])
 
     def test_ow_client_add_mod_uses_manager_create_and_upload_contract(self) -> None:
         client = OWClient("https://example.com", "demo", "secret", timeout=5, retries=0, retry_backoff=0.0)
@@ -292,8 +302,10 @@ class HttpClientTests(unittest.TestCase):
 
     def test_ow_client_upsert_mod_with_existing_id_uses_edit_path(self) -> None:
         client = OWClient("https://example.com", "demo", "secret", timeout=5, retries=0, retry_backoff=0.0)
+        client.user_id = 25
         client.session = _RecordingSession(
             [
+                _FakeResponse(200, payload={"authors": {"25": {"owner": False}}}),
                 _FakeResponse(200, payload={"id": 17}),
                 _FakeResponse(
                     201,
@@ -323,9 +335,10 @@ class HttpClientTests(unittest.TestCase):
 
         self.assertEqual(mod_id, 17)
         self.assertFalse(created)
-        self.assertEqual(len(client.session.calls), 2)
-        patch_method, patch_url, patch_kwargs = client.session.calls[0]
-        upload_method, upload_url, upload_kwargs = client.session.calls[1]
+        self.assertEqual(len(client.session.calls), 3)
+        self.assertEqual(client.session.calls[0][:2], ("get", "https://example.com/mods/17"))
+        patch_method, patch_url, patch_kwargs = client.session.calls[1]
+        upload_method, upload_url, upload_kwargs = client.session.calls[2]
         self.assertEqual((patch_method, patch_url), ("patch", "https://example.com/mods/17"))
         self.assertEqual(patch_kwargs["json"]["game_id"], 123)
         self.assertEqual(patch_kwargs["json"]["name"], "Example")
@@ -597,7 +610,7 @@ class HttpClientTests(unittest.TestCase):
             )
         )
         client._find_mod_by_source_with_wait = Mock(return_value=17)  # type: ignore[method-assign]
-        client.edit_mod = Mock(return_value=None)  # type: ignore[method-assign]
+        client.edit_mod = Mock(return_value=True)  # type: ignore[method-assign]
 
         mod_id, created = client.upsert_mod_with_file(
             "Example",
@@ -626,6 +639,51 @@ class HttpClientTests(unittest.TestCase):
             set_source=False,
             git_url=ANY,
         )
+
+    def test_ow_client_skips_a_foreign_mod_after_source_conflict(self) -> None:
+        client = OWClient("https://example.com", "demo", "secret", timeout=5, retries=0)
+        client.user_id = 25
+        client.session = _RecordingSession([
+            _FakeResponse(200, payload={"items": []}),
+            _FakeResponse(200, payload={"items": []}),
+            _FakeResponse(409, text='{"code":"MOD_SOURCE_ALREADY_EXISTS"}'),
+            _FakeResponse(200, payload={
+                "items": [{"id": 17, "source_id": "294100"}],
+                "pagination": {"total": 1},
+            }),
+            _FakeResponse(200, payload={"authors": {"31": {"owner": True}}}),
+        ])
+
+        result = client.upsert_mod_with_file(
+            "Example", "Short", "Long", "steam", 294100, 123, 0, False, "archive.zip",
+        )
+
+        self.assertIsNone(result)
+        self.assertEqual([call[:2] for call in client.session.calls if call[0] != "get"], [
+            ("post", "https://example.com/mods"),
+        ])
+
+    def test_ow_client_finds_hidden_mods_authored_by_bot(self) -> None:
+        client = OWClient("https://example.com", "demo", "secret", timeout=5, retries=0)
+        client.user_id = 25
+        client.session = _RecordingSession([
+            _FakeResponse(200, payload={
+                "items": [{"id": 17, "source_id": "public", "authors": {"31": {"owner": True}}}],
+                "pagination": {"total": 1},
+            }),
+            _FakeResponse(200, payload={
+                "items": [{"id": 18, "source_id": "hidden", "authors": {"25": {"owner": False}}}],
+                "pagination": {"total": 1},
+            }),
+        ])
+
+        mods = client.get_mods_by_source_ids("factorio", ["public", "hidden"])
+
+        self.assertEqual([client.is_mod_author(mod) for mod in mods], [False, True])
+        params = client.session.calls[1][2]["params"]
+        self.assertEqual(params["source_ids"], ["hidden"])
+        self.assertEqual(params["author_id"], 25)
+        self.assertTrue(params["show_not_public"])
 
 
 if __name__ == "__main__":

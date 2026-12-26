@@ -777,10 +777,14 @@ class ModSyncer:
             now_ts = int(time.time())
             window_label = _recent_edit_window_label()
             ow_mod_map = self._fetch_existing_ow_mods(batch_ids)
+            lookup_api = self.lookup_api or self.api
             fetch_ids: List[str] = []
             skipped_recent = 0
             for workshop_id in batch_ids:
                 ow_mod = ow_mod_map.get(str(workshop_id))
+                if ow_mod is not None and not lookup_api.is_mod_author(ow_mod):
+                    OW_LOG.info("Skipping OW mod %s: bot is not listed as an author", ow_mod["id"])
+                    continue
                 if ow_mod and _ow_recent_edit(ow_mod, now_ts):
                     skipped_recent += 1
                     self.source_log.info(
@@ -883,7 +887,7 @@ class ModSyncer:
                 "ow.mode": "metadata_update",
             },
         ):
-            api.edit_mod(
+            updated = api.edit_mod(
                 payload.ow_mod_id,
                 payload.title,
                 payload.short_desc,
@@ -895,6 +899,8 @@ class ModSyncer:
                 set_source=False,
                 **({"git_url": git_url} if git_url is not None else {}),
             )
+        if not updated:
+            return
         tag_manager.sync_mod_tags(payload.ow_mod_id, payload.tags, payload.tag_groups)
         dependency_manager.sync_dependencies(
             payload.ow_mod_id,
@@ -934,13 +940,7 @@ class ModSyncer:
                 except (TypeError, ValueError):
                     ow_mod_id = None
                 if ow_mod_id is not None:
-                    self.mod_index.set(
-                        str(item_id),
-                        {
-                            "id": int(ow_mod_id),
-                            "source_id": item_id,
-                        },
-                    )
+                    self.mod_index.set(str(item_id), ow_mod)
         if ow_mod is not None and _ow_recent_edit(ow_mod):
             OW_LOG.info(
                 "Skipping OW mod %s download (recent edit within %s)",
@@ -961,7 +961,7 @@ class ModSyncer:
                     "ow.mode": "upsert_with_file",
                 },
             ):
-                ow_mod_id, created_now = api.upsert_mod_with_file(
+                result = api.upsert_mod_with_file(
                     payload.title,
                     payload.short_desc,
                     payload.description,
@@ -974,23 +974,28 @@ class ModSyncer:
                     existing_id=ow_mod_id,
                     **({"git_url": git_url} if git_url is not None else {}),
                 )
+            if result is None:
+                return
+            ow_mod_id, created_now = result
             now_iso = datetime.now(timezone.utc).isoformat(timespec="seconds")
-            self.mod_index.set(
-                str(item_id),
-                {
-                    "id": int(ow_mod_id),
-                    "source_id": item_id,
-                    "file_updated_at": now_iso,
-                    "date_update_file": now_iso,
-                },
-            )
+            mod_index_entry = {
+                **(ow_mod or {}),
+                "id": int(ow_mod_id),
+                "source_id": item_id,
+                "file_updated_at": now_iso,
+                "date_update_file": now_iso,
+            }
+            if created_now or "authors" not in mod_index_entry:
+                mod_index_entry["authors"] = (
+                    {} if created_now and self.options.without_author else {str(self.api.user_id): {}}
+                )
+            self.mod_index.set(str(item_id), mod_index_entry)
             if created_now:
                 OW_LOG.info("Created OW mod %s for %s", int(ow_mod_id), item_id)
             else:
                 OW_LOG.info("Updated OW mod %s file", int(ow_mod_id))
-
-            if ow_mod_id is None:
-                return
+                if not api.can_sync_mod(ow_mod_id):
+                    return
 
             tag_manager.sync_mod_tags(int(ow_mod_id), payload.tags, payload.tag_groups)
             dependency_manager.sync_dependencies(

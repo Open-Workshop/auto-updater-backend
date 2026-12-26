@@ -416,14 +416,20 @@ class DependencyManager:
                     else:
                         missing_sources.append(dep_item.source_id)
                 current_dep_map = self._current_dependency_map(ow_mod_id)
-                for dep_id, optional in desired_dep_ids.items():
-                    if current_dep_map.get(dep_id) != optional:
-                        self.api.upsert_mod_dependency(ow_mod_id, dep_id, optional=optional)
+                updates = {
+                    dep_id: optional for dep_id, optional in desired_dep_ids.items()
+                    if current_dep_map.get(dep_id) != optional
+                }
+                removals = []
                 if self.prune and deps_ok and not missing_sources:
-                    for dep_id in current_dep_map:
-                        if dep_id not in desired_dep_ids:
-                            self.api.delete_mod_dependency(ow_mod_id, dep_id)
-                if not missing_sources:
+                    removals = [dep_id for dep_id in current_dep_map if dep_id not in desired_dep_ids]
+                can_update = not (updates or removals) or self.api.can_sync_mod(ow_mod_id)
+                if can_update:
+                    for dep_id, optional in updates.items():
+                        self.api.upsert_mod_dependency(ow_mod_id, dep_id, optional=optional)
+                    for dep_id in removals:
+                        self.api.delete_mod_dependency(ow_mod_id, dep_id)
+                if not missing_sources or not can_update:
                     with self._lock:
                         if self.pending_dependency_links.get(ow_mod_id) == info:
                             self.pending_dependency_links.pop(ow_mod_id, None)
@@ -529,15 +535,18 @@ class ConflictManager:
                     else:
                         missing_sources.append(conflict_source_id)
                 current_conflict_ids = self.api.get_mod_conflicts(ow_mod_id)
-                for conflict_id in desired_conflict_ids:
-                    if conflict_id not in current_conflict_ids:
-                        self.api.add_mod_conflict(ow_mod_id, conflict_id)
+                additions = [conflict_id for conflict_id in desired_conflict_ids if conflict_id not in current_conflict_ids]
+                removals = []
                 allow_prune = self.prune and not missing_sources
                 if allow_prune:
-                    for conflict_id in current_conflict_ids:
-                        if conflict_id not in desired_conflict_ids:
-                            self.api.delete_mod_conflict(ow_mod_id, conflict_id)
-                if not missing_sources:
+                    removals = [conflict_id for conflict_id in current_conflict_ids if conflict_id not in desired_conflict_ids]
+                can_update = not (additions or removals) or self.api.can_sync_mod(ow_mod_id)
+                if can_update:
+                    for conflict_id in additions:
+                        self.api.add_mod_conflict(ow_mod_id, conflict_id)
+                    for conflict_id in removals:
+                        self.api.delete_mod_conflict(ow_mod_id, conflict_id)
+                if not missing_sources or not can_update:
                     with self._lock:
                         if self.pending_conflict_links.get(ow_mod_id) == info:
                             self.pending_conflict_links.pop(ow_mod_id, None)

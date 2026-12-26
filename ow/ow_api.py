@@ -226,11 +226,13 @@ class OWClient:
         self.retries = max(0, int(retries))
         self.retry_backoff = max(0.0, float(retry_backoff))
         self.limits = limits or _GLOBAL_LIMITS
+        self.user_id: int | None = None
         self.session = requests.Session()
         self.session.headers.update({"User-Agent": "openworkshop-mirror/2.0"})
         self._retry_statuses = {500, 502, 503, 504}
 
     def login(self) -> None:
+        self.user_id = None
         if not self.login_name or not self.password:
             raise RuntimeError("Missing OW_LOGIN or OW_PASSWORD environment variables")
         url = f"{self.base_url}/sessions"
@@ -243,6 +245,30 @@ class OWClient:
             raise RuntimeError(
                 f"Login failed: {response.status_code} {response.text[:200]}"
             )
+        try:
+            user_id = response.json()["user_id"]
+        except (ValueError, KeyError, TypeError) as exc:
+            raise RuntimeError("Manager session response lacks a valid user_id") from exc
+        if type(user_id) is not int or user_id < 1:
+            raise RuntimeError("Manager session response lacks a valid user_id")
+        self.user_id = user_id
+
+    def is_mod_author(self, mod: Dict[str, Any]) -> bool:
+        authors = mod.get("authors")
+        return (
+            self.user_id is not None
+            and isinstance(authors, dict)
+            and str(self.user_id) in authors
+        )
+
+    def can_sync_mod(self, mod_id: int) -> bool:
+        response = self.request("get", f"/mods/{mod_id}", params={"include": ["authors"]})
+        if response.status_code not in (403, 404):
+            response.raise_for_status()
+            if self.is_mod_author(response.json()):
+                return True
+        logging.info("Skipping OW mod %s: bot authorship could not be confirmed", mod_id)
+        return False
 
     @staticmethod
     def _is_name_too_long_message(message: str | None) -> bool:
@@ -415,23 +441,7 @@ class OWClient:
         return [item for item in list_all_pages(fetch) if isinstance(item, dict)]
 
     def get_mod_by_source(self, source: str, source_id: Any) -> Optional[Dict[str, Any]]:
-        response = self.request(
-            "get",
-            "/mods",
-            params={
-                "page_size": 1,
-                "page": 0,
-                "sources": [source],
-                "source_ids": [source_id],
-                "include": ["dates"],
-            },
-        )
-        if not self.is_success(response):
-            return None
-        payload = response.json()
-        for item in _response_items(payload):
-            if not isinstance(item, dict):
-                continue
+        for item in self.get_mods_by_source_ids(source, [source_id], page_size=1):
             if str(item.get("source_id")) == str(source_id):
                 return item
         return None
@@ -443,23 +453,29 @@ class OWClient:
             return []
         size = _clamp_page_size(max(page_size, len(source_ids)))
 
-        def fetch(page: int) -> Dict[str, Any]:
-            response = self.request(
-                "get",
-                "/mods",
-                params={
+        def find(ids: List[Any], *, include_own_hidden: bool = False) -> List[Dict[str, Any]]:
+            def fetch(page: int) -> Dict[str, Any]:
+                params = {
                     "page_size": size,
                     "page": page,
                     "sources": [source],
-                    "source_ids": source_ids,
-                    "include": ["dates"],
-                },
-            )
-            if not self.is_success(response):
-                return {"items": []}
-            return response.json()
+                    "source_ids": ids,
+                    "include": ["dates", "authors"],
+                }
+                if include_own_hidden:
+                    params.update(author_id=self.user_id, show_not_public=True)
+                response = self.request("get", "/mods", params=params)
+                response.raise_for_status()
+                return response.json()
 
-        return [item for item in list_all_pages(fetch) if isinstance(item, dict)]
+            return [item for item in list_all_pages(fetch) if isinstance(item, dict)]
+
+        mods = find(source_ids)
+        found = {str(mod.get("source_id")) for mod in mods}
+        missing = [source_id for source_id in source_ids if str(source_id) not in found]
+        if missing and self.user_id is not None:
+            mods.extend(find(missing, include_own_hidden=True))
+        return mods
 
     def find_mod_by_source(self, source: str, source_id: Any) -> Optional[int]:
         mod = self.get_mod_by_source(source, source_id)
@@ -941,7 +957,7 @@ class OWClient:
             return _result(mod_id, True)
         mod_id = self._find_mod_by_source_with_wait(source, source_id)
         if mod_id is not None:
-            return _result(mod_id, True)
+            return _result(mod_id, False)
         raise RuntimeError("Failed to parse mod id from response")
 
     @staticmethod
@@ -963,74 +979,37 @@ class OWClient:
         *,
         existing_id: int | None = None,
         git_url: Any = _UNSET,
-    ) -> tuple[int, bool]:
-        if existing_id is None:
-            existing_id = self.find_mod_by_source(source, source_id)
-        if existing_id is not None:
-            self.edit_mod(
-                existing_id,
-                name,
-                short_desc,
-                desc,
-                source,
-                source_id,
-                game_id,
-                public_mode,
-                file_path,
-                set_source=False,
-                git_url=git_url,
-            )
-            return int(existing_id), False
+    ) -> tuple[int, bool] | None:
+        mod_id = existing_id if existing_id is not None else self.find_mod_by_source(source, source_id)
+        if mod_id is None:
+            try:
+                add_result = self.add_mod(
+                    name,
+                    short_desc,
+                    desc,
+                    source,
+                    source_id,
+                    game_id,
+                    public_mode,
+                    without_author,
+                    file_path,
+                    return_created=True,
+                    git_url=git_url,
+                )
+            except RuntimeError as exc:
+                if not self._is_mod_source_conflict_error(exc):
+                    raise
+                mod_id = self._find_mod_by_source_with_wait(source, source_id, attempts=12, delay=1.5)
+                if mod_id is None:
+                    logging.info("Skipping OW source %s/%s: existing mod is not visible", source, source_id)
+                    return None
+            else:
+                mod_id, created = add_result
+                if created:
+                    return mod_id, True
 
-        try:
-            add_result = self.add_mod(
-                name,
-                short_desc,
-                desc,
-                source,
-                source_id,
-                game_id,
-                public_mode,
-                without_author,
-                file_path,
-                return_created=True,
-                git_url=git_url,
-            )
-        except RuntimeError as exc:
-            if not self._is_mod_source_conflict_error(exc):
-                raise
-            existing_id = self._find_mod_by_source_with_wait(
-                source,
-                source_id,
-                attempts=12,
-                delay=1.5,
-            )
-            if existing_id is None:
-                raise
-            self.edit_mod(
-                int(existing_id),
-                name,
-                short_desc,
-                desc,
-                source,
-                source_id,
-                game_id,
-                public_mode,
-                file_path,
-                set_source=False,
-                git_url=git_url,
-            )
-            return int(existing_id), False
-
-        if not isinstance(add_result, tuple):
-            return int(add_result), True
-        mod_id, created = add_result
-        if created:
-            return int(mod_id), True
-
-        # If add hit a source conflict, ensure the file is uploaded to the existing mod.
-        self.edit_mod(
-            int(mod_id),
+        if not self.edit_mod(
+            mod_id,
             name,
             short_desc,
             desc,
@@ -1041,8 +1020,9 @@ class OWClient:
             file_path,
             set_source=False,
             git_url=git_url,
-        )
-        return int(mod_id), False
+        ):
+            return None
+        return mod_id, False
 
     def edit_mod(
         self,
@@ -1058,7 +1038,9 @@ class OWClient:
         *,
         set_source: bool = True,
         git_url: Any = _UNSET,
-    ) -> None:
+    ) -> bool:
+        if not self.can_sync_mod(mod_id):
+            return False
         name, short_desc, desc = self.limits.limit_mod_fields(name, short_desc, desc)
 
         def send(mod_name: str) -> requests.Response:
@@ -1106,6 +1088,7 @@ class OWClient:
                     f"Failed to update mod file {mod_id}: "
                     f"{upload_response.status_code} {upload_response.text}"
                 )
+        return True
 
     def list_tags(
         self,
