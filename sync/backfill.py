@@ -12,12 +12,13 @@ from collections import Counter
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 import requests
 
+from factorio.factorio_mod import FactorioModLoader
 from manifests import Manifest, read_archive
-from ow.bbcode import bbcode_to_text
+from ow.bbcode import bbcode_to_text, markdown_to_bbcode
 from ow.ow_api import OWClient
 from steam.steam_mod import _unwrap_steam_linkfilter_url
 from sync.game_metadata import GameMetadata
@@ -34,9 +35,12 @@ def clean_steam_links(text: str) -> str:
     def link(match):
         raw, title, label = match.groups()
         try:
+            if re.match(r"^https?%3A%2F%2F", raw, re.I):
+                raw = unquote(raw, errors="strict")
             target = _unwrap_steam_linkfilter_url(raw)
             url = urlsplit(target)
-            if url.scheme not in ("https", "http") or not url.hostname or any(ord(c) < 32 for c in target):
+            if (url.scheme not in ("https", "http") or not url.hostname or url.username
+                    or any(ord(c) < 32 for c in target) or chr(92) in target):
                 return match[0]
         except ValueError:
             return match[0]
@@ -127,6 +131,25 @@ class Importer:
                 if data and data.package:
                     self.metadata._update_package(entry.item, data.package)
 
+    def update_text(self, entry, card, data):
+        changes = card_changes(self.api, card, self.source, data)
+        if self.source == "factorio" and "@@MDPLACEHOLDER_" in (card.get("description") or ""):
+            if not re.fullmatch(r"[a-zA-Z0-9_ -]+", entry.item):
+                return "bad_source_id"
+            time.sleep(0.5)
+            page = self.loader.load_batch([entry.item]).get(entry.item)
+            if not page or not page.description or page.description in (page.summary, page.title):
+                return "no_page"
+            rendered = markdown_to_bbcode(page.description, base="https://mods.factorio.com/")
+            _, _, text = self.api.limit_mod_fields(card["name"], "", rendered)
+            if not text or "@@MDPLACEHOLDER_" in text:
+                return "unresolved_text"
+            changes["description"] = text
+        if changes:
+            self.api.request("patch", f"/mods/{entry.mod}", json=changes).raise_for_status()
+            self.counters["text_or_url"] += 1
+        return "reviewed"
+
     def update_card(self, entry, card, data):
         build = card["builds"][0]
         if data and data.version and build["version_name"] != data.version:
@@ -181,12 +204,14 @@ class Importer:
                 if line.endswith(("\treviewed", "\tno_manifest", "\tstale")):
                     done.add(int(line.split("\t")[0]))
         pending = [row for row in entries if row.build not in done]
-        update = self.update_card if stage == "cards" else self.update_rules
+        update = {"cards": self.update_card, "rules": self.update_rules, "text": self.update_text}[stage]
+        if stage == "text" and self.game == 10:
+            self.loader = FactorioModLoader(25)
         with journal.open("a", buffering=1) as out:
             for i in range(0, len(pending), 25):
                 batch = pending[i:i+25]
                 fields = ["builds", "authors", "dates"]
-                if stage == "cards":
+                if stage in ("text", "cards"):
                     fields.extend(["short_description", "description"])
                 response = self.api.request("get", "/mods", params={
                     "ids": [e.mod for e in batch], "include": fields, "page_size": len(batch),
@@ -198,7 +223,7 @@ class Importer:
                     state = "stale"
                     if card and e.matches(card, self.game, self.source, self.api.user_id):
                         try:
-                            data = manifest_for(self.metadata.game, e, self.root)
+                            data = manifest_for(self.metadata.game, e, self.root) if stage != "text" else None
                             state = update(e, card, data)
                         except requests.HTTPError as error:
                             code = error.response.status_code
@@ -218,7 +243,7 @@ class Importer:
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("stage", choices=("cards", "rules"))
+    parser.add_argument("stage", choices=("cards", "rules", "text"))
     parser.add_argument("--game", type=int, required=True, choices=(2, 10))
     parser.add_argument("--root", type=Path, required=True)
     parser.add_argument("--pilot", action="store_true")
@@ -242,7 +267,10 @@ def main():
         importer.index(entries)
         api._version_boundary = lru_cache(maxsize=16384)(api._version_boundary)
     if args.pilot:
-        entries = [e for e in entries if e.mod in {99, 316, 1711, 2227, 3216, 107412, 107593}]
+        pilot = {99, 316, 1711, 2227, 3216, 107412, 107593}
+        if args.stage == "text":
+            pilot.update({2, 20, 107354, 107434})
+        entries = [e for e in entries if e.mod in pilot]
     importer.run(entries, args.stage, root / (args.stage + ".tsv"))
 
 

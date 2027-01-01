@@ -3,7 +3,7 @@ from unittest.mock import Mock
 
 from manifests import Manifest, Requirement
 from ow.ow_api import OWClient
-from sync.backfill import Entry, card_changes, clean_steam_links
+from sync.backfill import Entry, Importer, card_changes, clean_steam_links
 
 
 class ArchiveBackfillTests(unittest.TestCase):
@@ -18,6 +18,26 @@ class ArchiveBackfillTests(unittest.TestCase):
         api.limit_mod_fields.return_value = ("Mod", "Discord", "")
         self.assertEqual(card_changes(api, dict(name="Mod", description=old, short_description=old),
                                       "steam", Manifest()), {"description": fixed, "short_description": "Discord"})
+
+    def test_double_escaped_legacy_workshop_link(self):
+        old = "[url=https%3A%2F%2Fgithub.com%2Ffoo%2Fbar%3Fq%3Da%252Fb]GitHub[/url][github.com]"
+        self.assertEqual(clean_steam_links(old), "[url=https://github.com/foo/bar?q=a%2Fb]GitHub[/url]")
+        bad = "[url=https%3A%2F%2Fbad.host%0A%5D]x[/url]"
+        self.assertEqual(clean_steam_links(bad), bad)
+
+    def test_portal_placeholder_refresh_only_patches_description(self):
+        api = Mock()
+        api.limit_mod_fields.side_effect = lambda *args: args
+        importer = object.__new__(Importer)
+        importer.source, importer.api, importer.loader = "factorio", api, Mock()
+        importer.counters = {"text_or_url": 0}
+        importer.loader.load_batch.return_value = {"test": Mock(description="[![Discord](https://img.example/b)](https://discord.gg/f)")}
+        entry = Entry(10, 7, 0, "test", 4, 10)
+        state = importer.update_text(entry, {"name": "Mod", "description": "@@MDPLACEHOLDER_1@@"}, None)
+        self.assertEqual(state, "reviewed")
+        api.request.assert_called_once_with("patch", "/mods/10", json={
+            "description": "[url=https://discord.gg/f][img]https://img.example/b[/img][/url]"
+        })
 
     def test_snapshot_matches_owner_build_and_file_generation(self):
         row = Entry(10, 7, 0, "test", 4, 10)
