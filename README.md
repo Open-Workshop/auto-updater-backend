@@ -1,6 +1,8 @@
 # Auto Updater Backend
 
-Сервис зеркалирует моды из Steam Workshop в Open Workshop. Репозиторий теперь поддерживает не только одиночный запуск parser, но и kubernetes-native control plane: `MirrorInstance` CRD, оператор, web UI и раздельные workload'ы для parser и `steamcmd-runner`.
+Сервис зеркалирует моды из Steam Workshop и Factorio Mod Portal в Open Workshop. Репозиторий теперь поддерживает не только одиночный запуск parser, но и kubernetes-native control plane: `MirrorInstance` CRD, оператор, web UI и раздельные workload'ы для parser и `steamcmd-runner`.
+
+[Описания, манифесты RimWorld и Factorio, карточки DLC и сверка старых архивов](docs/game-manifests.md)
 
 ## Архитектура
 

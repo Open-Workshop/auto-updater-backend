@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 import shutil
 import threading
 import time
@@ -13,9 +14,6 @@ from core.telemetry import start_span
 from core.parser_registry import default_parser_type
 from core.utils import (
     dedupe_images,
-    has_files,
-    truncate,
-    zip_directory,
 )
 from factorio.factorio_mod import (
     FactorioModLoader,
@@ -23,7 +21,7 @@ from factorio.factorio_mod import (
     list_factorio_mod_names,
 )
 from kube.workload_auth import ARCHIVE_TOKEN, authorization_header
-from ow.bbcode import markdown_to_bbcode
+from ow.bbcode import bbcode_to_text, markdown_to_bbcode
 from ow.ow_api import ApiClient
 from steam.depot_downloader import download_mod_archive
 from steam.steam_api import (
@@ -31,6 +29,7 @@ from steam.steam_api import (
     steam_stats_reset,
     steam_stats_snapshot,
 )
+from sync.game_metadata import GameMetadata
 from sync.state import (
     DownloadTask,
     ModIndex,
@@ -52,9 +51,9 @@ from sync.support import (
     ResourceSyncer,
     SteamModLoader,
     TagManager,
-    ensure_game,
+    ensure_game as ensure_game,
     ow_recent_edit as _ow_recent_edit,
-    ow_last_edit_ts,
+    parse_ow_datetime,
     recent_edit_window_label as _recent_edit_window_label,
 )
 CATALOG_BACKPRESSURE_HIGH_WATERMARK = 10
@@ -138,7 +137,7 @@ class SteamWorkshopSyncAdapter:
         return text or ""
 
     def source_git_url(self, mod: SourceModProtocol) -> str | None:
-        return None
+        return getattr(mod, "git_url", "") or None
 
     def download_worker_count(self, runner_url: str | None) -> int:
         return STEAM_DOWNLOADER_WORKER_COUNT if runner_url else 1
@@ -288,7 +287,7 @@ class FactorioSyncAdapter:
         return {}
 
     def render_description(self, text: str) -> str:
-        return markdown_to_bbcode(text)
+        return markdown_to_bbcode(text, base="https://mods.factorio.com/")
 
     def source_git_url(self, mod: SourceModProtocol) -> str | None:
         git_url = str(getattr(mod, "git_url", "") or "").strip()
@@ -322,6 +321,10 @@ class FactorioSyncAdapter:
                 "Skipping Factorio archive download for %s: missing version",
                 mod.item_id,
             )
+            return None
+        if (not re.fullmatch(r"[\w -]{1,128}", str(mod.item_id), re.ASCII)
+                or not re.fullmatch(r"[0-9]{1,6}\.[0-9]{1,6}\.[0-9]{1,6}", version)):
+            PARSER_LOG.warning("Ignoring invalid Factorio package or version %r %r", mod.item_id, version)
             return None
         archive_path = mirror_root / "factorio_archives" / f"{mod.item_id}-{version}.zip"
         return download_factorio_mod_archive(
@@ -427,6 +430,7 @@ class ModSyncer:
         self.adapter = get_sync_adapter(parser_type)
         self.source_name = self.adapter.source_name
         self.source_label = self.adapter.source_label
+        self.metadata = GameMetadata(self.source_name, self.steam_app_id, game_id, mirror_root)
         self.source_log = tagged_logger(self.source_name)
 
         self.queue = WorkQueue()
@@ -457,13 +461,15 @@ class ModSyncer:
             enabled=options.sync_dependencies,
             prune=options.prune_dependencies,
             scrape_required_items=options.scrape_required_items,
-            enqueue_metadata=self.queue.enqueue_metadata,
-            lookup_mod=self.mod_index.get,
+            enqueue_metadata=self._queue_related,
+            lookup_mod=self._lookup_related,
         )
         self.conflict_manager = ConflictManager(
             api,
-            enqueue_metadata=self.queue.enqueue_metadata,
-            lookup_mod=self.mod_index.get,
+            enabled=options.sync_dependencies,
+            prune=options.prune_dependencies,
+            enqueue_metadata=self._queue_related,
+            lookup_mod=self._lookup_related,
         )
         self.resource_syncer = ResourceSyncer(
             api,
@@ -489,6 +495,7 @@ class ModSyncer:
             self._clear_local_caches("startup")
             self.adapter.reset_stats()
             self.tag_manager.preload()
+            self.metadata.preload(self.api)
             self.lookup_api = self._create_lookup_api()
             self.queue.configure_downloaders(self.download_worker_count)
             producer = threading.Thread(
@@ -529,9 +536,13 @@ class ModSyncer:
                 if self.lookup_api is not None:
                     self.lookup_api.session.close()
                     self.lookup_api = None
+            for mod_id, deps, conflicts in self.metadata.resolved_after_scan():
+                if self.api.can_sync_mod(mod_id):
+                    self._sync_rules(mod_id, deps, conflicts, complete=False)
+            self.dependency_manager.retry_pending()
+            self.conflict_manager.retry_pending()
             if self._worker_error is not None:
                 raise self._worker_error
-            self.dependency_manager.retry_pending()
 
             stats = self.adapter.snapshot_stats()
             if stats.get("total"):
@@ -742,6 +753,18 @@ class ModSyncer:
                 time.sleep(self.options.page_delay)
             return True
 
+    def _lookup_related(self, item: str) -> dict | None:
+        if item in self.metadata.builtins:
+            return self.metadata.local.get(item)
+        row = self.mod_index.get(item)
+        if row and (row.get("game_id", self.game_id) != self.game_id or row.get("condition") == "draft"):
+            return None
+        return row
+
+    def _queue_related(self, item: str) -> None:
+        if item not in self.metadata.builtins:
+            self.queue.enqueue_metadata(item)
+
     def _fetch_existing_ow_mods(
         self,
         source_ids: List[str],
@@ -817,6 +840,10 @@ class ModSyncer:
 
             for workshop_id in fetch_ids:
                 mod = self.source_mod_cache.get(str(workshop_id))
+                if mod and self.source_name == "steam" and getattr(mod, "app_id", ""):
+                    if mod.app_id != str(self.steam_app_id):
+                        self.source_log.warning("Skipping item %s from another game", workshop_id)
+                        continue
                 if not mod:
                     self.source_log.warning("%s page missing for %s", self.source_label, workshop_id)
                     continue
@@ -870,17 +897,69 @@ class ModSyncer:
             self._process_metadata_update(task.item_id, task.payload)
         else:
             self._process_file_update(task.item_id, task.payload, task.archive_path)
-        self._worker_dependency_manager().retry_pending()
-        self._worker_conflict_manager().retry_pending()
+
+    def _sync_related(self, mod_id: int, payload: ModPayload) -> None:
+        tag_manager = self._worker_tag_manager()
+        tag_manager.sync_mod_tags(mod_id, payload.tags, payload.tag_groups)
+        if payload.build_tags:
+            tag_manager.sync_build_tags(mod_id, payload.build_tags)
+        conflicts = payload.conflicts if payload.conflicts is not None else getattr(payload.mod, "conflicts", [])
+        self._sync_rules(mod_id, payload.deps, conflicts, complete=payload.deps_ok)
+        if self.options.sync_dependencies:
+            self.metadata.defer(mod_id, payload)
+        self._worker_resource_syncer().sync_resources(mod_id, payload.mod, payload.images, payload.images_incomplete)
+
+    def _sync_rules(self, mod_id: int, deps: list[SourceDependency], conflicts: list[str], *, complete: bool) -> None:
+        # Dependencies first discovered in the archive may arrive after the producer exits.
+        if self.options.sync_dependencies and self.metadata.game:
+            targets = {dep.source_id for dep in deps} | set(conflicts)
+            missing = sorted(item for item in targets - self.metadata.builtins if not self.mod_index.has(item))
+            for start in range(0, len(missing), 50):
+                batch = missing[start:start + 50]
+                rows = self._worker_api().get_mods_by_source_ids(self.source_name, batch)
+                self.mod_index.remember_many(batch, {str(row["source_id"]): row for row in rows})
+        self._worker_dependency_manager().sync_dependencies(mod_id, deps, complete)
+        self._worker_conflict_manager().sync_conflicts(
+            mod_id, conflicts, **({} if complete else {"complete": False}),
+        )
+
+    def _apply_manifest(self, payload: ModPayload, archive: Path) -> None:
+        self.metadata.enrich(payload, archive)
+        self._apply_manifest_fields(payload)
+
+    def _apply_manifest_fields(self, payload: ModPayload) -> None:
+        manifest = payload.manifest
+        if not manifest:
+            return
+        if manifest.description and (not getattr(payload.mod, "description", "")
+                                     or payload.description == payload.title):
+            payload.description = self.adapter.render_description(manifest.description)
+            payload.title, payload.short_desc, payload.description = self.api.limit_mod_fields(
+                payload.title, bbcode_to_text(payload.description) or payload.title, payload.description
+            )
+        if not getattr(payload.mod, "git_url", "") and re.match(
+                r"^https://(?:github\.com|gitlab\.com|codeberg\.org)/[^/]+/[^/]+", manifest.homepage):
+            payload.mod.git_url = manifest.homepage
+        if manifest.version:
+            payload.mod.version = manifest.version
 
     def _process_metadata_update(self, item_id: str, payload: ModPayload) -> None:
         if payload.ow_mod_id is None:
             return
         api = self._worker_api()
-        tag_manager = self._worker_tag_manager()
-        dependency_manager = self._worker_dependency_manager()
-        conflict_manager = self._worker_conflict_manager()
-        resource_syncer = self._worker_resource_syncer()
+        # A replacement keeps the build ID. Only accept its matching offline export.
+        # Never rename an old file from the current public page alone.
+        build_id = (payload.ow_mod or {}).get("build_id")
+        archive = None
+        if self.metadata.game and build_id:
+            directory = self.mirror_root / "backfill" / str(self.game_id)
+            replacement = payload.ow_mod.get("file_replaced_at")
+            if replacement:
+                directory /= str(parse_ow_datetime(replacement))
+            archive = next((p for ext in (".zip", ".tar.zst")
+                            if (p := directory / f"{int(build_id)}{ext}").is_file()), None)
+            if archive:
+                self._apply_manifest(payload, archive)
         OW_LOG.info("Updating OW mod %s metadata", payload.ow_mod_id)
         git_url = self.adapter.source_git_url(payload.mod)
         with start_span(
@@ -905,22 +984,16 @@ class ModSyncer:
             )
         if not updated:
             return
-        tag_manager.sync_mod_tags(payload.ow_mod_id, payload.tags, payload.tag_groups)
-        dependency_manager.sync_dependencies(
-            payload.ow_mod_id,
-            payload.deps,
-            payload.deps_ok,
-        )
-        conflict_manager.sync_conflicts(
-            payload.ow_mod_id,
-            [str(conflict) for conflict in getattr(payload.mod, "conflicts", []) if conflict],
-        )
-        resource_syncer.sync_resources(
-            payload.ow_mod_id,
-            payload.mod,
-            payload.images,
-            payload.images_incomplete,
-        )
+        if build_id and payload.manifest and payload.manifest.version:
+            if not api.name_existing_release(
+                payload.ow_mod_id, build_id, payload.manifest.version,
+                file_replaced_at=payload.ow_mod.get("file_replaced_at"),
+            ):
+                OW_LOG.warning("Skipping stale build metadata for mod %s", payload.ow_mod_id)
+                return
+        if archive:
+            self.metadata.remember(payload)
+        self._sync_related(payload.ow_mod_id, payload)
 
     def _process_file_update(
         self,
@@ -929,10 +1002,6 @@ class ModSyncer:
         archive_path: Path,
     ) -> None:
         api = self._worker_api()
-        tag_manager = self._worker_tag_manager()
-        dependency_manager = self._worker_dependency_manager()
-        conflict_manager = self._worker_conflict_manager()
-        resource_syncer = self._worker_resource_syncer()
         ow_mod = payload.ow_mod
         ow_mod_id = payload.ow_mod_id
         if ow_mod is None:
@@ -956,6 +1025,7 @@ class ModSyncer:
             return
 
         try:
+            self._apply_manifest(payload, archive_path)
             git_url = self.adapter.source_git_url(payload.mod)
             with start_span(
                 "ow.mod_upsert",
@@ -976,6 +1046,7 @@ class ModSyncer:
                     self.options.without_author,
                     archive_path,
                     existing_id=ow_mod_id,
+                    version_name=getattr(payload.mod, "version", ""),
                     **({"git_url": git_url} if git_url is not None else {}),
                 )
             if result is None:
@@ -985,6 +1056,7 @@ class ModSyncer:
             mod_index_entry = {
                 **(ow_mod or {}),
                 "id": int(ow_mod_id),
+                "condition": "published",
                 "source_id": item_id,
                 ("file_published_at" if created_now else "file_replaced_at"): now_iso,
             }
@@ -1000,22 +1072,8 @@ class ModSyncer:
                 if not api.can_sync_mod(ow_mod_id):
                     return
 
-            tag_manager.sync_mod_tags(int(ow_mod_id), payload.tags, payload.tag_groups)
-            dependency_manager.sync_dependencies(
-                int(ow_mod_id),
-                payload.deps,
-                payload.deps_ok,
-            )
-            conflict_manager.sync_conflicts(
-                int(ow_mod_id),
-                [str(conflict) for conflict in getattr(payload.mod, "conflicts", []) if conflict],
-            )
-            resource_syncer.sync_resources(
-                int(ow_mod_id),
-                payload.mod,
-                payload.images,
-                payload.images_incomplete,
-            )
+            self.metadata.remember(payload)
+            self._sync_related(int(ow_mod_id), payload)
         finally:
             self._notify_archive_done(item_id)
             self._safe_unlink(archive_path)
@@ -1080,11 +1138,8 @@ class ModSyncer:
                 [(getattr(group, "name", ""), list(getattr(group, "tags", []) or [])) for group in tag_groups],
             )
 
-        short_desc = self.adapter.render_description(summary or raw_description)
-        if not short_desc:
-            short_desc = title
-        short_desc = truncate(short_desc, 256)
-        description = truncate(self.adapter.render_description(raw_description), 10000)
+        description = self.adapter.render_description(raw_description)
+        short_desc = bbcode_to_text(self.adapter.render_description(summary) if summary else description) or title
         title, short_desc, description = self.api.limit_mod_fields(
             title, short_desc, description
         )
@@ -1104,8 +1159,6 @@ class ModSyncer:
         page_conflicts = [str(conflict) for conflict in getattr(mod, "conflicts", []) if conflict]
         page_conflicts = [conflict for conflict in page_conflicts if conflict != str(workshop_id)]
         page_ok = mod.page_ok
-        self.dependency_manager.queue_missing_sources([dep.source_id for dep in page_deps])
-        self.conflict_manager.queue_missing_sources(page_conflicts)
 
         with start_span(
             "images.prepare_payload",
@@ -1134,7 +1187,7 @@ class ModSyncer:
             "on" if allow_image_scrape else "off",
         )
 
-        return ModPayload(
+        payload = ModPayload(
             mod=mod,
             title=title,
             short_desc=short_desc,
@@ -1148,7 +1201,14 @@ class ModSyncer:
             ow_mod=ow_mod,
             ow_mod_id=ow_mod_id,
             is_new=ow_mod_id is None,
+            conflicts=page_conflicts,
         )
+        self.metadata.enrich(payload)
+        if payload.manifest:
+            self._apply_manifest_fields(payload)
+        self.dependency_manager.queue_missing_sources([dep.source_id for dep in payload.deps])
+        self.conflict_manager.queue_missing_sources(payload.conflicts or [])
+        return payload
 
     def _collect_images(self, mod: SourceModProtocol, allow_image_scrape: bool) -> List[str]:
         images: List[str] = []
@@ -1171,6 +1231,7 @@ class ModSyncer:
                     SourceDependency(
                         source_id,
                         bool(getattr(item, "optional", False)),
+                        getattr(item, "rule", None),
                     )
                 )
             return normalized
@@ -1190,9 +1251,11 @@ class ModSyncer:
         with start_span("mod.file_update_decision"):
             if ow_mod is None:
                 return True
-            steam_latest_ts = max(mod.updated_ts, mod.created_ts)
-            ow_latest_ts = ow_last_edit_ts(ow_mod)
-            return steam_latest_ts > ow_latest_ts
+            if ow_mod.get("condition") == "draft":
+                return True
+            latest = getattr(mod, "released_ts", 0) or max(mod.updated_ts, mod.created_ts)
+            file_ts = max(parse_ow_datetime(ow_mod.get(key)) for key in ("file_published_at", "file_replaced_at"))
+            return latest > (file_ts or parse_ow_datetime(ow_mod.get("created_at")))
 
     def _download_mod_archive(self, mod: SourceModProtocol) -> Optional[Path]:
         item_id = str(mod.item_id)

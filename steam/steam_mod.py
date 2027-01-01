@@ -10,7 +10,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import List, Tuple
-from urllib.parse import parse_qs, unquote, urlparse
+from urllib.parse import parse_qs, urlparse
 
 import aiohttp
 import requests
@@ -78,6 +78,8 @@ class SteamMod:
     dependency_items: List[SourceDependency] = field(default_factory=list)
     conflicts: List[str] = field(default_factory=list)
     version: str = ""
+    dlc_app_ids: tuple[str, ...] = ()
+    app_id: str = ""
     logo: str = ""
     screenshots: List[str] = field(default_factory=list)
     size_text: str = ""
@@ -212,7 +214,14 @@ class SteamMod:
         else:
             screenshots = screenshot_urls
 
-        dependency_items = _extract_dependencies(html_text)
+        dependency_items = _extract_dependencies(parser)
+        dlc_ids = []
+        for node in parser.css(".requiredDLCItem .requiredDLCName a"):
+            match = re.match(r"https://store\.steampowered\.com/app/([0-9]+)(?:[/?]|$)", node.attributes.get("href") or "")
+            if match:
+                dlc_ids.append(match[1])
+        tab = parser.css_first("a.apphub_sectionTab")
+        app = re.match(r"https://steamcommunity\.com/app/([0-9]+)", tab.attributes.get("href") or "") if tab else None
         dependencies = [dep.source_id for dep in dependency_items]
 
         return cls(
@@ -223,6 +232,8 @@ class SteamMod:
             tag_groups=tag_groups,
             dependencies=dependencies,
             dependency_items=dependency_items,
+            dlc_app_ids=tuple(dict.fromkeys(dlc_ids)),
+            app_id=app[1] if app else "",
             logo=logo_url,
             screenshots=screenshots,
             size_text=size_text,
@@ -244,6 +255,8 @@ class SteamMod:
         self.dependency_items = list(other.dependency_items)
         self.conflicts = list(other.conflicts)
         self.version = other.version
+        self.app_id = other.app_id
+        self.dlc_app_ids = other.dlc_app_ids
         self.logo = other.logo
         self.screenshots = list(other.screenshots)
         self.size_text = other.size_text
@@ -771,12 +784,15 @@ def _clean_text(value: str | None) -> str:
 def _clean_description(value: str | None) -> str:
     if not value:
         return ""
-    return _normalize_steam_linkfilter_urls(html_to_bbcode(value))
+    return html_to_bbcode(value, base="https://steamcommunity.com/", steam_link=_normalize_steam_linkfilter_urls)
 
 
 def _normalize_steam_linkfilter_urls(value: str) -> str:
     def replace(match: re.Match[str]) -> str:
-        return _unwrap_steam_linkfilter_url(match.group(0))
+        try:
+            return _unwrap_steam_linkfilter_url(match.group(0))
+        except ValueError:
+            return match.group(0)
 
     return _STEAM_LINKFILTER_URL_RE.sub(replace, value)
 
@@ -792,7 +808,7 @@ def _unwrap_steam_linkfilter_url(url: str) -> str:
     target = params.get("u", [""])[0].strip()
     if not target:
         return url
-    return unquote(target)
+    return target
 
 
 def _is_openworkshop_url(url: str) -> bool:
@@ -875,8 +891,7 @@ def _parse_steam_date(value: str | None) -> int:
     return 0
 
 
-def _extract_dependencies(html_text: str) -> List[SourceDependency]:
-    parser = HTMLParser(html_text)
+def _extract_dependencies(parser: HTMLParser) -> List[SourceDependency]:
     ids: List[SourceDependency] = []
     seen = set()
     for node in parser.css("div#RequiredItems a"):
@@ -887,7 +902,7 @@ def _extract_dependencies(html_text: str) -> List[SourceDependency]:
         query = parse_qs(parsed.query)
         item_ids = query.get("id") or []
         for item_id in item_ids:
-            if not item_id or item_id in seen:
+            if not re.fullmatch(r"[1-9][0-9]{0,19}", item_id) or item_id in seen:
                 continue
             seen.add(item_id)
             ids.append(SourceDependency(item_id))

@@ -182,6 +182,19 @@ class TagManager:
                     ow_mod_id,
                 )
 
+    def sync_build_tags(self, mod_id: int, groups: list[SourceTagGroup]) -> None:
+        if not self.enabled or not groups:
+            return
+        ids, complete = self._resolve_grouped_tag_ids(groups)
+        if not ids:
+            return
+        managed = set()
+        if self.prune and complete:
+            with self._lock:
+                group_ids = {self._group_name_to_id.get(self._normalize_key(group.name)) for group in groups}
+                managed = {key for key, group in self._tag_id_to_group_id.items() if group and group in group_ids}
+        self.api.sync_build_tags(mod_id, ids, managed)
+
     def _resolve_grouped_tag_ids(self, tag_groups: List[SourceTagGroup]) -> tuple[List[int], bool]:
         desired_tag_ids: List[int] = []
         resolved = True
@@ -350,13 +363,14 @@ class DependencyManager:
                 SourceDependency(
                     source_id,
                     bool(getattr(item, "optional", False)),
+                    getattr(item, "rule", None),
                 )
             )
         return normalized
 
-    def _sync(self, mod_id: int, desired: dict[int, bool], prune: bool) -> None:
+    def _sync(self, mod_id: int, desired: dict[int, SourceDependency], prune: bool) -> None:
         self.api.sync_build_relations(
-            mod_id, {key: "optional" if optional else "required" for key, optional in desired.items()},
+            mod_id, {key: dep.rule or ("optional" if dep.optional else "required") for key, dep in desired.items()},
             conflicts=False, prune=prune,
         )
 
@@ -378,13 +392,13 @@ class DependencyManager:
                 "deps.ok": deps_ok,
             },
         ):
-            desired_dep_ids: Dict[int, bool] = {}
+            desired_dep_ids: Dict[int, SourceDependency] = {}
             missing_sources: List[str] = []
             for dep_item in dep_items:
                 dep_source_id = dep_item.source_id
                 dep_mod = self.lookup_mod(dep_source_id)
                 if dep_mod:
-                    desired_dep_ids[int(dep_mod.get("id"))] = dep_item.optional
+                    desired_dep_ids[int(dep_mod.get("id"))] = dep_item
                 else:
                     missing_sources.append(dep_source_id)
                     self.enqueue_metadata(dep_source_id)
@@ -418,12 +432,12 @@ class DependencyManager:
             for ow_mod_id, info in pending_items:
                 dep_items = self._normalize_dependency_items(info.get("deps", []))
                 deps_ok = bool(info.get("deps_ok", True))
-                desired_dep_ids: Dict[int, bool] = {}
+                desired_dep_ids: Dict[int, SourceDependency] = {}
                 missing_sources: List[str] = []
                 for dep_item in dep_items:
                     dep_mod = self.lookup_mod(dep_item.source_id)
                     if dep_mod:
-                        desired_dep_ids[int(dep_mod.get("id"))] = dep_item.optional
+                        desired_dep_ids[int(dep_mod.get("id"))] = dep_item
                     else:
                         missing_sources.append(dep_item.source_id)
                 can_update = self.api.can_sync_mod(ow_mod_id)
@@ -474,7 +488,7 @@ class ConflictManager:
         for conflict_source_id in conflict_source_ids:
             self.enqueue_metadata(str(conflict_source_id))
 
-    def sync_conflicts(self, ow_mod_id: int, conflict_source_ids: List[str]) -> None:
+    def sync_conflicts(self, ow_mod_id: int, conflict_source_ids: List[str], *, complete: bool = True) -> None:
         if not self.enabled:
             return
         with start_span(
@@ -498,13 +512,14 @@ class ConflictManager:
 
             self.api.sync_build_relations(
                 ow_mod_id, dict.fromkeys(desired_conflict_ids, "conflict"), conflicts=True,
-                prune=self.prune and not missing_sources,
+                prune=self.prune and complete and not missing_sources,
             )
 
             if missing_sources:
                 with self._lock:
                     self.pending_conflict_links[ow_mod_id] = {
                         "conflicts": conflict_source_ids,
+                        "complete": complete,
                     }
             else:
                 with self._lock:
@@ -533,7 +548,7 @@ class ConflictManager:
                 if can_update:
                     self.api.sync_build_relations(
                         ow_mod_id, dict.fromkeys(desired_conflict_ids, "conflict"), conflicts=True,
-                        prune=self.prune and not missing_sources,
+                        prune=self.prune and info.get("complete", True) and not missing_sources,
                     )
                 if not missing_sources or not can_update:
                     with self._lock:

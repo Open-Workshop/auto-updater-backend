@@ -1,0 +1,250 @@
+"""One-off, resumable import of verified manifest exports for existing mirror builds."""
+
+from __future__ import annotations
+
+import argparse
+import gzip
+import logging
+import os
+import re
+import time
+from collections import Counter
+from dataclasses import dataclass
+from functools import lru_cache
+from pathlib import Path
+from urllib.parse import urlsplit
+
+import requests
+
+from manifests import Manifest, read_archive
+from ow.bbcode import bbcode_to_text
+from ow.ow_api import OWClient
+from steam.steam_mod import _unwrap_steam_linkfilter_url
+from sync.game_metadata import GameMetadata
+from sync.metadata import parse_ow_datetime
+from sync.relationships import TagManager
+from sync.state import SourceTagGroup
+
+_LINK = re.compile(r"\[url=([^\]\n]+)]((?:(?!\[url=|\[/url]).)*)\[/url](?:\[([a-z0-9._-]+\.[a-z0-9-]+)])?", re.I | re.S)
+_CODE = re.compile(r"(\[code].*?\[/code])", re.I | re.S)
+
+
+def clean_steam_links(text: str) -> str:
+    """Strip only the generated suffix matching the actual link, outside code samples."""
+    def link(match):
+        raw, title, label = match.groups()
+        try:
+            target = _unwrap_steam_linkfilter_url(raw)
+            url = urlsplit(target)
+            if url.scheme not in ("https", "http") or not url.hostname or any(ord(c) < 32 for c in target):
+                return match[0]
+        except ValueError:
+            return match[0]
+        target = target.replace("[", "%5B").replace("]", "%5D").replace(" ", "%20")
+        suffix = f"[{label}]" if label and label.casefold() != url.hostname else ""
+        return f"[url={target}]{title}[/url]{suffix}"
+
+    return "".join(part if i % 2 else _LINK.sub(link, part) for i, part in enumerate(_CODE.split(text)))
+
+
+@dataclass(frozen=True)
+class Entry:
+    mod: int
+    build: int
+    replaced: int
+    item: str
+    version: int
+    published: int
+
+    def path(self, root: Path) -> Path:
+        return (root / str(self.replaced) if self.replaced else root) / f"{self.build}.zip"
+
+    def matches(self, card, game, source, owner):
+        builds = card.get("builds", [])
+        return (
+            card["id"] == self.mod and card.get("condition") == "published" and card.get("public") == 0
+            and card.get("game_id") == game and card.get("source") == source and card.get("source_id") == self.item
+            and (card.get("authors") or {}).get(str(owner), {}).get("owner")
+            and len(builds) == 1 and builds[0]["id"] == self.build and builds[0]["version_id"] == self.version
+            and builds[0]["status"] == "published"
+            and parse_ow_datetime(builds[0].get("published_at")) == self.published
+            and parse_ow_datetime(builds[0].get("file_replaced_at")) == self.replaced
+        )
+
+
+def manifest_for(game, entry, root):
+    path = entry.path(root)
+    if not path.is_file():
+        return None
+    data = read_archive(game, path, root_only=game == "rimworld")
+    if data and game == "factorio" and data.package != entry.item:
+        logging.warning("Package mismatch on build %d", entry.build)
+        return None
+    return data
+
+
+def card_changes(api, card, source, manifest):
+    changes = {}
+    if source == "steam":
+        old = card.get("description") or ""
+        cleaned = clean_steam_links(old)
+        summary = card.get("short_description") or ""
+        if cleaned != old and len(cleaned) <= 10000:
+            changes["description"] = cleaned
+        if "[/" in summary or "[url=" in summary or "[img]" in summary or "[*]" in summary:
+            text = bbcode_to_text(cleaned or clean_steam_links(summary))
+            _, short, _ = api.limit_mod_fields(card["name"], text, "")
+            if short and short != summary:
+                changes["short_description"] = short
+    if manifest and not card.get("git_url") and re.fullmatch(
+        r"https://(?:github\.com|gitlab\.com|codeberg\.org)/[\w.-]+/[\w./-]+", manifest.homepage
+    ):
+        changes["git_url"] = manifest.homepage
+    return changes
+
+
+class Importer:
+    def __init__(self, api, game, directory):
+        self.api = api
+        self.game = game
+        self.source = "steam" if game == 2 else "factorio"
+        self.root = directory
+        self.metadata = GameMetadata(self.source, 294100 if game == 2 else 0, game, directory)
+        self.metadata.preload(api)
+        if self.metadata.builtins != self.metadata.local.keys():
+            raise RuntimeError("Missing or ambiguous curated DLC cards")
+        self.tags = TagManager(api, game, 50, enabled=True, prune=False)
+        self.tags.preload()
+        self.counters = Counter()
+        self.targets = {key: value["id"] for key, value in self.metadata.local.items()}
+
+    def index(self, entries):
+        for entry in entries:
+            if entry.item not in self.metadata.builtins:
+                self.targets[entry.item] = entry.mod
+            if self.source == "steam":
+                data = manifest_for(self.metadata.game, entry, self.root)
+                if data and data.package:
+                    self.metadata._update_package(entry.item, data.package)
+
+    def update_card(self, entry, card, data):
+        build = card["builds"][0]
+        if data and data.version and build["version_name"] != data.version:
+            if not self.api.name_existing_release(
+                entry.mod, entry.build, data.version, file_replaced_at=build.get("file_replaced_at")
+            ):
+                return "stale"
+            self.counters["named"] += 1
+        if data and data.game_versions:
+            group = SourceTagGroup("Version", list(data.game_versions))
+            ids, complete = self.tags._resolve_grouped_tag_ids([group])
+            if not complete:
+                self.counters["tag_unresolved"] += 1
+            added = sorted(set(ids) - set(build["tag_ids"]))
+            if added and len(added) + len(build["tag_ids"]) <= 90:
+                self.api.request("patch", f"/mods/{entry.mod}/builds/{entry.build}", json={
+                    "revision": build["edit_revision"], "tag_ids": {"add": added},
+                }).raise_for_status()
+                self.counters["tagged"] += 1
+        changes = card_changes(self.api, card, self.source, data)
+        if changes:
+            self.api.request("patch", f"/mods/{entry.mod}", json=changes).raise_for_status()
+            self.counters["text_or_url"] += 1
+        return "reviewed" if data else "no_manifest"
+
+    def update_rules(self, entry, card, data: Manifest | None):
+        if not data:
+            return "no_manifest"
+        build = card["builds"][0]
+        deps, conflicts = {}, set()
+        if not self.metadata._merge(entry.item, data.requirements, deps, conflicts):
+            self.counters["incomplete"] += 1
+        required = {r["target_mod_id"] for r in build["relations"] if r.get("kind") == "required"}
+        desired = {self.targets[t]: d.rule for t, d in deps.items() if t in self.targets}
+        bad = {self.targets[t]: "conflict" for t in conflicts - deps.keys() if t in self.targets}
+        self.counters["unresolved"] += len((deps.keys() | conflicts) - self.targets.keys())
+        # Keep existing author rules and page requirements when the archive is incomplete.
+        known_bad = {r["target_mod_id"] for r in build["relations"] if r.get("kind") in {"conflict", "unstable"}}
+        desired = {t: d for t, d in desired.items() if t not in known_bad}
+        bad = {t: d for t, d in bad.items() if t not in required}
+        changes = self.api.relation_changes(entry.mod, build, desired, conflicts=False, prune=False)
+        changes.extend(self.api.relation_changes(entry.mod, build, bad, conflicts=True, prune=False))
+        if changes:
+            self.api.apply_relation_changes(entry.mod, build, changes)
+            self.counters["rules"] += len(changes)
+        return "reviewed"
+
+    def run(self, entries, stage, journal):
+        done = set()
+        if journal.exists():
+            for line in journal.read_text().splitlines():
+                if line.endswith(("\treviewed", "\tno_manifest", "\tstale")):
+                    done.add(int(line.split("\t")[0]))
+        pending = [row for row in entries if row.build not in done]
+        update = self.update_card if stage == "cards" else self.update_rules
+        with journal.open("a", buffering=1) as out:
+            for i in range(0, len(pending), 25):
+                batch = pending[i:i+25]
+                fields = ["builds", "authors", "dates"]
+                if stage == "cards":
+                    fields.extend(["short_description", "description"])
+                response = self.api.request("get", "/mods", params={
+                    "ids": [e.mod for e in batch], "include": fields, "page_size": len(batch),
+                })
+                response.raise_for_status()
+                cards = {r["id"]: r for r in response.json()["items"]}
+                for e in batch:
+                    card = cards.get(e.mod)
+                    state = "stale"
+                    if card and e.matches(card, self.game, self.source, self.api.user_id):
+                        try:
+                            data = manifest_for(self.metadata.game, e, self.root)
+                            state = update(e, card, data)
+                        except requests.HTTPError as error:
+                            code = error.response.status_code
+                            if code not in {400, 404, 409, 413, 422}:
+                                raise
+                            state = f"http_{code}"
+                            logging.warning("build %d %s %s", e.build, state, error.response.text[:220])
+                            self.counters["errors"] += 1
+                    self.counters[state] += 1
+                    print(e.build, state, sep="\t", file=out)
+                    if self.counters["errors"] > max(10, (i+1)//50):
+                        raise RuntimeError("Too many rejected changes")
+                if i % 250 == 0 or i + 25 >= len(pending):
+                    print(stage, len(done) + min(i+25, len(pending)), dict(self.counters), flush=True)
+                time.sleep(0.35)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("stage", choices=("cards", "rules"))
+    parser.add_argument("--game", type=int, required=True, choices=(2, 10))
+    parser.add_argument("--root", type=Path, required=True)
+    parser.add_argument("--pilot", action="store_true")
+    args = parser.parse_args()
+    root = args.root
+    entries = []
+    with gzip.open(root / "queue.gz", "rt") as queue:
+        for line in queue:
+            game, mod, bid, _, ts, source, vid, published = line.strip().split("\t")
+            if int(game) == args.game:
+                entries.append(Entry(int(mod), int(bid), int(ts), bytes.fromhex(source).decode(),
+                                     int(vid), int(published)))
+    api = OWClient(os.environ["OW_API_BASE"], os.environ["OW_LOGIN"], os.environ["OW_PASSWORD"],
+                   timeout=45, retries=2, retry_backoff=3)
+    api.login()
+    api.load_limits()
+    importer = Importer(api, args.game, root)
+    if args.stage == "rules":
+        if not (root / "extracted").exists():
+            raise RuntimeError("Wait for the complete package index")
+        importer.index(entries)
+        api._version_boundary = lru_cache(maxsize=16384)(api._version_boundary)
+    if args.pilot:
+        entries = [e for e in entries if e.mod in {99, 316, 1711, 2227, 3216, 107412, 107593}]
+    importer.run(entries, args.stage, root / (args.stage + ".tsv"))
+
+
+if __name__ == "__main__":
+    main()

@@ -6,6 +6,7 @@ from pathlib import Path
 from unittest.mock import ANY, Mock, patch
 
 import steam.steam_api as steam_api_module
+from manifests import Requirement
 from ow.ow_api import OWClient
 from steam.steam_api import RetryPolicy, SteamClient
 
@@ -246,6 +247,74 @@ class HttpClientTests(unittest.TestCase):
         self.assertEqual(upload_kwargs["json"]["owner_type"], "mod")
         self.assertEqual(upload_kwargs["json"]["owner_id"], 101)
         self.assertEqual(upload_kwargs["json"]["mode"], "create")
+
+    def test_mirror_version_rollover_and_guard_against_draft_or_stale_rename(self):
+        client = OWClient("https://example.com", "demo", "secret", timeout=5, retries=0, retry_backoff=0.0)
+        build = {"id": 42, "version_id": 45, "status": "published"}
+        release = {"name": "1.0", "builds": [build], "status": "published"}
+        def response(**updates):
+            return _FakeResponse(200, payload={"items": [dict(release, **updates), {"name": "0.9"}]})
+        client.session = _RecordingSession([
+            response(), response(), response(), response(status="withdrawn"), response(),
+            response(name="Без номера"), _FakeResponse(200, payload=dict(release, name="Без номера")),
+            _FakeResponse(200), response(name="Без номера"),
+            _FakeResponse(200, payload=dict(release, name="Без номера", builds=[dict(build, id=43)])),
+            response(), _FakeResponse(200, payload=dict(release, builds=[dict(build, file_replaced_at="2026-01-02")])),
+        ])
+        self.assertEqual(client._mirror_build(7, "1.0"), build)
+        self.assertIsNone(client._mirror_build(7, "1.1"))
+        with self.assertRaises(RuntimeError):
+            client._mirror_build(7, "")
+        with self.assertRaises(RuntimeError):
+            client._mirror_build(7, "1.1")
+        self.assertFalse(client.name_existing_release(7, 41, "1.0"))
+        self.assertTrue(client.name_existing_release(7, 42, "1.0"))
+        self.assertFalse(client.name_existing_release(7, 42, "1.0"))
+        self.assertFalse(client.name_existing_release(7, 42, "1.0", file_replaced_at="2026-01-01"))
+        writes = [c for c in client.session.calls if c[0] != "get"]
+        self.assertEqual(len(writes), 1)
+        self.assertEqual(writes[0][1], "https://example.com/mods/7/versions/45")
+        self.assertEqual(writes[0][2]["json"], {"name": "1.0"})
+
+    def test_version_bounds_are_ids_from_full_pagination_not_strings(self):
+        client = OWClient("https://example.com", "demo", "secret", timeout=5, retries=0, retry_backoff=0.0)
+        rule = {"id": 9, "target_mod_id": 20, "kind": "required", "target_load_order": "before",
+                "order_strength": "required"}
+        build = {"id": 42, "status": "published", "relations": [rule], "edit_revision": 5}
+        def page(key, name, more=False):
+            return _FakeResponse(200, payload={"items": [{"id": key, "name": name}],
+                                               "pagination": {"has_next": more, "next": key}})
+        client.session = _RecordingSession([
+            _FakeResponse(200, payload={"items": [{"builds": [build]}]}),
+            page(7, "1.10", True), page(77, "1.2"), page(55, "3.0"),
+            page(21, "2", True), page(22, "2"), _FakeResponse(200, payload={"revision": 6})
+        ])
+        client.sync_build_relations(7, {
+            20: Requirement("A", "required", ">=", "1.2", "before", "required"),
+            30: Requirement("B", "optional", "=", "3.0"),
+            40: Requirement("C", "required", "<", "2"),
+        }, conflicts=False, prune=True)
+        self.assertEqual(client.session.calls[2][2]["params"]["before_id"], 7)
+        self.assertEqual(client.session.calls[-1][2]["json"], {"revision": 5, "relations": {
+            "update": [{"id": 9, "lower_version_id": 77, "lower_inclusive": True}],
+            "add": [
+                {"target_mod_id": 30, "kind": "optional", "lower_version_id": 55, "lower_inclusive": True,
+                 "upper_version_id": 55, "upper_inclusive": True},
+                {"target_mod_id": 40, "kind": "required"},
+            ]
+        }})
+
+    def test_build_tag_delta_keeps_author_tags(self):
+        client = OWClient("https://example.com", "demo", "secret", timeout=5, retries=0, retry_backoff=0.0)
+        build = {"id": 42, "status": "published", "tag_ids": [11, 12, 31], "edit_revision": 5}
+        client.session = _RecordingSession([
+            _FakeResponse(200, payload={"items": [{"builds": [build]}]}),
+            _FakeResponse(200),
+        ])
+        client.sync_build_tags(7, [12, 13], {11, 12, 13})
+        method, url, kwargs = client.session.calls[-1]
+        self.assertEqual((method, url), ("patch", "https://example.com/mods/7/builds/42"))
+        self.assertEqual(kwargs["json"], {"revision": 5, "tag_ids": {"add": [13], "remove": [11]}})
 
     def test_build_relations_send_only_changes_and_chain_revisions(self) -> None:
         client = OWClient("https://example.com", "demo", "secret", timeout=5, retries=0, retry_backoff=0.0)
@@ -592,6 +661,7 @@ class HttpClientTests(unittest.TestCase):
             "archive.zip",
             set_source=False,
             git_url=ANY,
+            version_name="",
         )
 
     def test_ow_client_skips_a_foreign_mod_after_source_conflict(self) -> None:

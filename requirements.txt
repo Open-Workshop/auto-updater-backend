@@ -9,3 +9,5 @@ uptrace==1.45.0
 opentelemetry-instrumentation-requests==0.66b3
 opentelemetry-instrumentation-aiohttp-client==0.66b3
 kubernetes==37.0.3
+markdown-it-py==4.0.0
+defusedxml==0.7.1

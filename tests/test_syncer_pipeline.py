@@ -11,11 +11,6 @@ from sync.state import SourceTagGroup
 
 
 def _install_syncer_stubs() -> None:
-    aiohttp = types.ModuleType("aiohttp")
-    aiohttp.ClientTimeout = object
-    aiohttp.ClientSession = object
-    sys.modules["aiohttp"] = aiohttp
-
     pil = types.ModuleType("PIL")
     pil.Image = types.SimpleNamespace(open=lambda *_args, **_kwargs: None)
     pil.ImageOps = types.SimpleNamespace(exif_transpose=lambda image: image)
@@ -229,6 +224,24 @@ class SyncerPipelineTests(unittest.TestCase):
             is_mod_author=syncer.api.is_mod_author,
         )
         return syncer
+
+    def test_archive_only_dependencies_resolve_builtin_and_regular_mod_after_scan(self):
+        from dataclasses import replace
+        syncer = self._make_syncer(parser_type="factorio")
+        syncer.options = replace(syncer.options, sync_dependencies=True)
+        syncer.dependency_manager.enabled = True
+        syncer.dependency_manager.scrape_required_items = True
+        syncer.metadata.local = {"quality": {"id": 77}}
+        api = syncer.api
+        api.get_mods_by_source_ids = Mock(return_value=[
+            dict(id=12, source_id="flib", game_id=12, condition="published")
+        ])
+        api.sync_build_relations = Mock()
+        syncer._sync_rules(99, [self.syncer.SourceDependency("quality"), self.syncer.SourceDependency("flib")],
+                           [], complete=True)
+        api.get_mods_by_source_ids.assert_called_once_with("factorio", ["flib"])
+        api.sync_build_relations.assert_called_once_with(99, {77: "required", 12: "required"},
+                                                         conflicts=False, prune=False)
 
     def test_default_catalog_backpressure_watermarks_are_reduced(self) -> None:
         syncer = self._make_syncer()
@@ -827,9 +840,11 @@ class SyncerPipelineTests(unittest.TestCase):
                 file_path,
                 *,
                 existing_id=None,
+                version_name="",
                 git_url=None,
             ):
                 recorded["git_url"] = git_url
+                recorded["version"] = version_name
                 return 42, False
 
         syncer._worker_api = lambda: ApiStub()
@@ -872,6 +887,7 @@ class SyncerPipelineTests(unittest.TestCase):
 
         syncer._process_file_update("factorio-dimension-warp", payload, Path("/tmp/factorio-dimension-warp.zip"))
 
+        self.assertEqual(recorded["version"], "0.7.2")
         self.assertEqual(recorded["git_url"], "https://github.com/Kyria/dimension-warp")
         self.assertEqual(recorded["conflicts"], ["dimension-fix"])
         self.assertEqual(
@@ -921,6 +937,7 @@ class SyncerPipelineTests(unittest.TestCase):
                 file_path,
                 *,
                 existing_id=None,
+                version_name="",
                 git_url=None,
             ):
                 recorded["name"] = name
@@ -1009,6 +1026,7 @@ class SyncerPipelineTests(unittest.TestCase):
                 file_path,
                 *,
                 existing_id=None,
+                version_name="",
                 git_url=None,
             ):
                 recorded["source_id"] = source_id

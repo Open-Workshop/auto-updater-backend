@@ -110,11 +110,11 @@ class FactorioModTests(unittest.TestCase):
         self.assertEqual(mod.dependencies, ["Krastorio2"])
         self.assertEqual(
             [dep.source_id for dep in mod.dependency_items],
-            ["aai-containers", "Krastorio2"],
+            ["space-age", "aai-containers", "Krastorio2"],
         )
         self.assertEqual(
             [dep.optional for dep in mod.dependency_items],
-            [True, False],
+            [True, True, False],
         )
         self.assertEqual(mod.conflicts, ["factorissimo-2-notnotmelon"])
         self.assertTrue(mod.page_ok)
@@ -144,8 +144,8 @@ class FactorioModTests(unittest.TestCase):
 
         self.assertEqual(mod.version, "0.7.2")
         self.assertEqual(mod.dependencies, ["Krastorio2"])
-        self.assertEqual([dep.source_id for dep in mod.dependency_items], ["Krastorio2"])
-        self.assertEqual([dep.optional for dep in mod.dependency_items], [False])
+        self.assertEqual([dep.source_id for dep in mod.dependency_items], ["Krastorio2", "space-age"])
+        self.assertEqual([dep.optional for dep in mod.dependency_items], [False, True])
 
     def test_download_factorio_mod_archive_uses_storage_host(self) -> None:
         response = Mock()

@@ -8,7 +8,7 @@ from contextlib import asynccontextmanager, closing, contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Tuple
+from typing import Any, Dict, Iterable, List
 from urllib.parse import quote, urljoin, urlparse
 
 import aiohttp
@@ -21,6 +21,8 @@ from core.proxy_stats import record_proxy_request, proxy_error_type
 
 from core.log_tags import tagged_logger
 from core.utils import ensure_dir, extension_from_headers
+from manifests import Manifest
+from manifests.factorio import parse_info
 from sync.state import SourceDependency, SourceModProtocol
 
 
@@ -32,14 +34,6 @@ DEFAULT_IMAGE_CONCURRENCY = 6
 DEFAULT_RETRIES = 2
 DEFAULT_RETRY_BACKOFF = 1.0
 DEFAULT_REQUEST_DELAY = 0.0
-_RESERVED_DEPENDENCIES = {
-    "base",
-    "core",
-    "space-age",
-    "quality",
-    "elevated-rails",
-}
-
 FACTORIO_LOG = tagged_logger("parser")
 
 
@@ -118,43 +112,6 @@ def _parse_iso_datetime(value: Any) -> tuple[str, int]:
     if dt.tzinfo is None:
         dt = dt.replace(tzinfo=timezone.utc)
     return rendered, int(dt.timestamp())
-
-
-def _parse_dependency_entry(value: Any) -> tuple[SourceDependency | None, str | None]:
-    rendered = _clean_text(value)
-    if not rendered:
-        return None, None
-    match = re.match(
-        r"^(?P<prefix>\(\?\)|[!?~])?\s*(?P<name>[A-Za-z0-9_-]+)",
-        rendered,
-    )
-    if not match:
-        return None, None
-    prefix = str(match.group("prefix") or "")
-    name = str(match.group("name") or "").strip()
-    if not name or name in _RESERVED_DEPENDENCIES:
-        return None, None
-    if prefix == "!":
-        return None, name
-    if prefix in {"?", "(?)", "~"}:
-        return SourceDependency(name, optional=True), None
-    if prefix:
-        return None, None
-    return SourceDependency(name, optional=False), None
-
-
-def _parse_dependencies(values: Any) -> tuple[list[SourceDependency], list[str]]:
-    if not isinstance(values, list):
-        return [], []
-    dependencies: list[SourceDependency] = []
-    conflicts: list[str] = []
-    for value in values:
-        dep_name, conflict_name = _parse_dependency_entry(value)
-        if dep_name:
-            dependencies.append(dep_name)
-        if conflict_name:
-            conflicts.append(conflict_name)
-    return _dedupe_keep_order(dependencies), _dedupe_keep_order(conflicts)
 
 
 def _version_from_release(release: Dict[str, Any] | None) -> str:
@@ -290,13 +247,11 @@ def download_factorio_mod_archive(
                         return None
                 else:
                     temp_path = target_path.with_suffix(f"{target_path.suffix}.part")
-                    digest = hashlib.sha256()
                     with temp_path.open("wb") as handle:
                         for chunk in response.iter_content(chunk_size=1024 * 1024):
                             if not chunk:
                                 continue
                             handle.write(chunk)
-                            digest.update(chunk)
                     temp_path.replace(target_path)
                     temp_path = None
                     return target_path
@@ -340,6 +295,8 @@ class FactorioMod:
     logo: str = ""
     screenshots: List[str] = field(default_factory=list)
     version: str = ""
+    released_ts: int = 0
+    manifest: Manifest | None = None
     created_at: str = ""
     updated_at: str = ""
     created_ts: int = 0
@@ -400,7 +357,12 @@ class FactorioMod:
             description = summary or title
         if not summary:
             summary = description or title
-        git_url = _clean_text(payload.get("source_url")) or _clean_text(payload.get("homepage"))
+        # A portal homepage is often a wiki or Discord invite. OW labels this field "Git".
+        git_url = _clean_text(payload.get("source_url"))
+        if not git_url:
+            homepage = _clean_text(payload.get("homepage"))
+            if re.match(r"^https://(?:github\.com|gitlab\.com|codeberg\.org)/[^/]+/[^/]+", homepage):
+                git_url = homepage
 
         category = _clean_text(payload.get("category"))
         tags = _dedupe_keep_order(_clean_text(item) for item in payload.get("tags") or [])
@@ -427,7 +389,13 @@ class FactorioMod:
 
         created_at, created_ts = _parse_iso_datetime(payload.get("created_at"))
         updated_at, updated_ts = _parse_iso_datetime(payload.get("updated_at"))
-        dependency_items, conflicts = _parse_dependencies(info_json.get("dependencies"))
+        manifest = parse_info(info_json)
+        _, released_ts = _parse_iso_datetime(latest.get("released_at"))
+        dependency_items = [
+            SourceDependency(rule.package, rule.kind == "optional", rule)
+            for rule in manifest.requirements if rule.kind != "conflict"
+        ]
+        conflicts = [rule.package for rule in manifest.requirements if rule.kind == "conflict"]
         dependencies = [item.source_id for item in dependency_items if not item.optional]
         version = _version_from_release(latest)
 
@@ -444,6 +412,8 @@ class FactorioMod:
             logo=logo,
             screenshots=screenshots,
             version=version,
+            manifest=manifest,
+            released_ts=released_ts,
             created_at=created_at,
             updated_at=updated_at,
             created_ts=created_ts,
@@ -463,6 +433,8 @@ class FactorioMod:
         self.logo = other.logo
         self.screenshots = list(other.screenshots)
         self.version = other.version
+        self.manifest = other.manifest
+        self.released_ts = other.released_ts
         self.created_at = other.created_at
         self.updated_at = other.updated_at
         self.created_ts = other.created_ts

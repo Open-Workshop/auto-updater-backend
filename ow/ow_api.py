@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import logging
 import random
@@ -14,6 +15,8 @@ from urllib.parse import parse_qsl, urlencode, urljoin, urlparse, urlunparse
 import requests
 
 from core.utils import truncate
+from ow.bbcode import limit_description
+from manifests import Requirement
 
 _DEFAULT_LIMITS: Dict[str, int] = {
     "game_name": 128,
@@ -84,7 +87,7 @@ class OWLimits:
             short_desc,
             self.limit("mod_short_description", _DEFAULT_LIMITS["mod_short_description"]),
         )
-        description = truncate(
+        description = limit_description(
             description,
             self.limit("mod_description", _DEFAULT_LIMITS["mod_description"]),
         )
@@ -883,6 +886,7 @@ class OWClient:
         *,
         return_created: bool = False,
         git_url: Any = _UNSET,
+        version_name: str = "",
     ) -> int | tuple[int, bool]:
         name, short_desc, desc = self.limits.limit_mod_fields(name, short_desc, desc)
 
@@ -932,7 +936,7 @@ class OWClient:
             )
         mod_id = self.extract_id(response)
         if mod_id is not None:
-            self._upload_archive(mod_id, file_path, None)
+            self._upload_archive(mod_id, file_path, None, version_name)
             return _result(mod_id, True)
         mod_id = self._find_mod_by_source_with_wait(source, source_id)
         if mod_id is not None:
@@ -958,6 +962,7 @@ class OWClient:
         *,
         existing_id: int | None = None,
         git_url: Any = _UNSET,
+        version_name: str = "",
     ) -> tuple[int, bool] | None:
         mod_id = existing_id if existing_id is not None else self.find_mod_by_source(source, source_id)
         if mod_id is None:
@@ -974,6 +979,7 @@ class OWClient:
                     file_path,
                     return_created=True,
                     git_url=git_url,
+                    version_name=version_name,
                 )
             except RuntimeError as exc:
                 if not self._is_mod_source_conflict_error(exc):
@@ -999,6 +1005,7 @@ class OWClient:
             file_path,
             set_source=False,
             git_url=git_url,
+            version_name=version_name,
         ):
             return None
         return mod_id, False
@@ -1017,6 +1024,7 @@ class OWClient:
         *,
         set_source: bool = True,
         git_url: Any = _UNSET,
+        version_name: str = "",
     ) -> bool:
         if not self.can_sync_mod(mod_id):
             return False
@@ -1044,7 +1052,7 @@ class OWClient:
                 f"Failed to edit mod {mod_id}: {response.status_code} {response.text}"
             )
         if file_path:
-            self._upload_archive(mod_id, file_path, self._mirror_build(mod_id))
+            self._upload_archive(mod_id, file_path, self._mirror_build(mod_id, version_name), version_name)
         return True
 
     def list_tags(
@@ -1171,22 +1179,50 @@ class OWClient:
                 (response.text or "")[:200],
             )
 
-    def _mirror_build(self, mod_id: int) -> dict | None:
-        # External mirrors own a single release. Never guess which variant to overwrite.
-        result = self.request("get", f"/mods/{mod_id}/versions", params={"editor": True, "limit": 2})
-        result.raise_for_status()
-        versions = result.json()["items"]
+    def _mirror_build(self, mod_id: int, version_name: str | None = None) -> dict | None:
+        # Manager returns drafts first, then releases by version_order (newest first).
+        response = self.request("get", f"/mods/{mod_id}/versions", params={"editor": True, "limit": 2})
+        response.raise_for_status()
+        versions = response.json()["items"]
         if not versions:
             return None
-        if len(versions) == 1:
-            builds = versions[0]["builds"]
-            if not builds and versions[0]["status"] == "draft":
+        current = versions[0]
+        builds = current["builds"]
+        if current.get("status") == "draft" and not builds and version_name is not None:
+            if current.get("name") == (version_name or "Без номера"):
+                return None  # create_version replays the original request key
+        if (len(builds) != 1 or builds[0]["status"] != "published"
+                or current.get("status", "published") != "published"):
+            raise RuntimeError(f"Ambiguous or unpublished mirror build for mod {mod_id}")
+        if version_name is not None:
+            if not version_name and current.get("name", "Без номера") != "Без номера":
+                raise RuntimeError(f"Cannot replace named release without a version for mod {mod_id}")
+            if version_name and current["name"] != version_name:
                 return None
-            if len(builds) == 1 and builds[0]["status"] == "published":
-                return builds[0]
-        raise RuntimeError(f"Mod {mod_id} does not have a single published mirror build")
+        return builds[0]
 
-    def _upload_archive(self, mod_id: int, file_path, build: dict | None) -> None:
+    def name_existing_release(
+        self, mod_id: int, build_id: int, name: str, *, file_replaced_at: str | None = None,
+    ) -> bool:
+        """Enrich a legacy card only when the expected build is still current."""
+        build = self._mirror_build(mod_id)
+        if not build or build["id"] != build_id:
+            return False
+        path = f"/mods/{mod_id}/versions/{build['version_id']}"
+        result = self.request("get", path, params={"editor": True})
+        result.raise_for_status()
+        current = result.json()
+        if (len(current["builds"]) != 1 or current["builds"][0]["id"] != build_id
+                or current["builds"][0].get("file_replaced_at") != file_replaced_at):
+            return False
+        if current["name"] == name:
+            return True
+        if current["name"] != "Без номера":
+            return False
+        self.request("patch", path, json={"name": name}).raise_for_status()
+        return True
+
+    def _upload_archive(self, mod_id: int, file_path, build: dict | None, version_name: str = "") -> None:
         path = Path(file_path)
         data = {
             "kind": "mod_archive", "owner_type": "mod", "owner_id": mod_id,
@@ -1194,13 +1230,17 @@ class OWClient:
             "filename": path.name,
         }
         if build is None:
-            # Retry a failed first transfer without allocating another version.
+            key = (hashlib.sha256(f"{mod_id}:{version_name}".encode()).hexdigest()
+                   if version_name else f"mirror-initial-{mod_id}")
             version = self.request(
                 "post", f"/mods/{mod_id}/versions",
-                json={"name": "Без номера", "request_id": f"mirror-initial-{mod_id}"},
+                json={"name": version_name or "Без номера", "request_id": key},
             )
             version.raise_for_status()
-            data.update(mode="create", version_id=version.json()["id"])
+            release = version.json()
+            if release.get("status", "draft") != "draft":
+                raise RuntimeError(f"Refusing to overwrite an older or withdrawn release of mod {mod_id}")
+            data.update(mode="create", version_id=release["id"])
         else:
             data.update(mode="replace", build_id=build["id"])
         job = self.request("post", "/uploads", json=data, allow_redirects=False)
@@ -1215,12 +1255,69 @@ class OWClient:
         if build is None:
             self.request("post", f"/mods/{mod_id}/builds/{build_id}/publish", json={}).raise_for_status()
 
+    def sync_build_tags(self, mod_id: int, tags: list[int], managed: set[int]) -> None:
+        build = self._mirror_build(mod_id)
+        if not build:
+            return
+        current = set(build["tag_ids"])
+        add = set(tags) - current
+        remove = (current & managed) - set(tags)
+        if not (add or remove):
+            return
+        if len(current | add) - len(remove) > 90:
+            logging.warning("Build tag limit exceeded for %s", mod_id)
+            return
+        self.request("patch", f"/mods/{mod_id}/builds/{build['id']}", json={
+            "revision": build["edit_revision"],
+            "tag_ids": {"add": sorted(add), "remove": sorted(remove)},
+        }).raise_for_status()
+
+    def _version_boundary(self, mod_id: int, name: str) -> int | None:
+        params = {"limit": 50, "relation_limit": 1}
+        matches = []
+        while True:
+            result = self.request("get", f"/mods/{mod_id}/versions", params=params)
+            if result.status_code in {403, 404}:
+                return None
+            result.raise_for_status()
+            page = result.json()
+            matches.extend(row["id"] for row in page["items"] if row["name"] == name)
+            if not page["pagination"]["has_next"] or len(matches) > 1:
+                break
+            params["before_id"] = page["pagination"]["next"]
+        return matches[0] if len(matches) == 1 else None
+
+    def _relation_fields(self, target: int, wanted: str | Requirement) -> dict:
+        if isinstance(wanted, str):
+            return {"kind": wanted}
+        fields = {"kind": wanted.kind}
+        if wanted.order:
+            fields.update(target_load_order=wanted.order, order_strength=wanted.strength)
+        if wanted.version:
+            boundary = self._version_boundary(target, wanted.version)
+            if boundary is None:
+                logging.info("No unique version %s for mod %s, retaining dependency without bound",
+                             wanted.version, target)
+            else:
+                inclusive = "=" in wanted.operator
+                if wanted.operator in {">", ">=", "="}:
+                    fields.update(lower_version_id=boundary, lower_inclusive=inclusive)
+                if wanted.operator in {"<", "<=", "="}:
+                    fields.update(upper_version_id=boundary, upper_inclusive=inclusive)
+        return fields
+
     def sync_build_relations(
-        self, mod_id: int, desired: dict[int, str], *, conflicts: bool, prune: bool,
+        self, mod_id: int, desired: dict[int, str | Requirement], *, conflicts: bool, prune: bool,
     ) -> None:
         build = self._mirror_build(mod_id)
         if build is None:
             raise RuntimeError(f"No published build for mod {mod_id}")
+        changes = self.relation_changes(mod_id, build, desired, conflicts=conflicts, prune=prune)
+        self.apply_relation_changes(mod_id, build, changes)
+
+    def relation_changes(
+        self, mod_id: int, build: dict, desired: dict[int, str | Requirement], *, conflicts: bool, prune: bool,
+    ) -> list[tuple[str, Any]]:
         kinds = {"conflict", "unstable"} if conflicts else {"required", "optional"}
         pending = {key: value for key, value in desired.items() if key != mod_id}
         changes = []
@@ -1229,18 +1326,33 @@ class OWClient:
                 continue
             target = rule["target_mod_id"]
             wanted = pending.pop(target, None)
-            # A source cannot describe author-defined constraints or advisory conflicts.
+            # Preserve editor-only rules even when the source has no equivalent.
             if rule["kind"] == "unstable" or any(rule.get(key) for key in (
                 "any_of_group_id", "target_build_id", "lower_version_id", "upper_version_id",
-                "target_build_tag_ids", "target_load_order",
+                "target_build_tag_ids",
             )):
+                continue
+            if rule.get("target_load_order") and (
+                not isinstance(wanted, Requirement)
+                or (wanted.order, wanted.strength) != (rule["target_load_order"], rule.get("order_strength"))
+            ):
                 continue
             if wanted is None:
                 if prune:
                     changes.append(("remove", rule["id"]))
-            elif wanted != rule["kind"]:
-                changes.append(("update", {"id": rule["id"], "kind": wanted}))
-        changes.extend(("add", {"target_mod_id": key, "kind": kind}) for key, kind in pending.items())
+            else:
+                fields = self._relation_fields(target, wanted)
+                delta = {key: value for key, value in fields.items() if rule.get(key) != value}
+                if not prune and delta.get("kind") == "optional" and rule["kind"] == "required":
+                    # Incomplete input may not weaken a requirement present on the platform.
+                    delta.pop("kind", None)
+                if delta:
+                    changes.append(("update", {"id": rule["id"], **delta}))
+        for key, wanted in pending.items():
+            changes.append(("add", {"target_mod_id": key, **self._relation_fields(key, wanted)}))
+        return changes
+
+    def apply_relation_changes(self, mod_id: int, build: dict, changes: list[tuple[str, Any]]) -> None:
         revision = build["edit_revision"]
         for start in range(0, len(changes), 256):
             delta = {}

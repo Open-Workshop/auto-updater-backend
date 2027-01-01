@@ -7,11 +7,14 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Protocol
 
+from manifests import Manifest, Requirement
+
 
 @dataclass(frozen=True)
 class SourceDependency:
     source_id: str
     optional: bool = False
+    rule: Requirement | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "source_id", str(self.source_id).strip())
@@ -108,6 +111,9 @@ class ModPayload:
     ow_mod_id: Optional[int]
     is_new: bool
     tag_groups: List[SourceTagGroup] = field(default_factory=list)
+    manifest: Manifest | None = None
+    build_tags: list[SourceTagGroup] = field(default_factory=list)
+    conflicts: list[str] | None = None
 
 
 @dataclass(frozen=True)

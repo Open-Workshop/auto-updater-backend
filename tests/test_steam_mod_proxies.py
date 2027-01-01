@@ -43,7 +43,7 @@ class SteamModProxyTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(
             _clean_description(html),
-            "[url=https://github.com/foo]GitHub[/url] and [url]https://example.com/bar[/url]",
+            "[url=https://github.com/foo]GitHub[/url] and https://example.com/bar",
         )
 
     async def test_socks_proxy_uses_aiohttp_socks_connector(self) -> None:
