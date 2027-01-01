@@ -880,17 +880,7 @@ class SyncerPipelineTests(unittest.TestCase):
         )
 
     def test_dependency_manager_upserts_optional_dependency_flags(self) -> None:
-        recorded: list[tuple[str, int, int, bool]] = []
-
-        api = types.SimpleNamespace(
-            get_mod_dependency_links=lambda _mod_id: [],
-            upsert_mod_dependency=lambda mod_id, dep_id, *, optional=False: recorded.append(
-                ("upsert", mod_id, dep_id, optional)
-            ),
-            delete_mod_dependency=lambda mod_id, dep_id: recorded.append(
-                ("delete", mod_id, dep_id, False)
-            ),
-        )
+        api = Mock()
         manager = self.syncer.DependencyManager(
             api,
             enabled=True,
@@ -909,12 +899,8 @@ class SyncerPipelineTests(unittest.TestCase):
             deps_ok=True,
         )
 
-        self.assertCountEqual(
-            recorded,
-            [
-                ("upsert", 42, 10, False),
-                ("upsert", 42, 11, True),
-            ],
+        api.sync_build_relations.assert_called_once_with(
+            42, {10: "required", 11: "optional"}, conflicts=False, prune=True,
         )
 
     def test_file_update_passes_known_mod_id_to_upsert(self) -> None:
@@ -986,7 +972,6 @@ class SyncerPipelineTests(unittest.TestCase):
 
     def test_pending_dependency_is_not_applied_after_authorship_is_removed(self) -> None:
         api = Mock()
-        api.get_mod_dependency_links.return_value = []
         api.can_sync_mod.return_value = False
         manager = self.syncer.DependencyManager(
             api,
@@ -1003,8 +988,7 @@ class SyncerPipelineTests(unittest.TestCase):
         manager.retry_pending()
 
         api.can_sync_mod.assert_called_once_with(42)
-        api.upsert_mod_dependency.assert_not_called()
-        api.delete_mod_dependency.assert_not_called()
+        api.sync_build_relations.assert_not_called()
         self.assertEqual(manager.pending_dependency_links, {})
 
     def test_file_update_preserves_string_source_id(self) -> None:

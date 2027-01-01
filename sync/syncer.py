@@ -54,7 +54,7 @@ from sync.support import (
     TagManager,
     ensure_game,
     ow_recent_edit as _ow_recent_edit,
-    parse_ow_datetime as _parse_ow_datetime,
+    ow_last_edit_ts,
     recent_edit_window_label as _recent_edit_window_label,
 )
 CATALOG_BACKPRESSURE_HIGH_WATERMARK = 10
@@ -986,8 +986,7 @@ class ModSyncer:
                 **(ow_mod or {}),
                 "id": int(ow_mod_id),
                 "source_id": item_id,
-                "file_updated_at": now_iso,
-                "date_update_file": now_iso,
+                ("file_published_at" if created_now else "file_replaced_at"): now_iso,
             }
             if created_now or "authors" not in mod_index_entry:
                 mod_index_entry["authors"] = (
@@ -1192,11 +1191,7 @@ class ModSyncer:
             if ow_mod is None:
                 return True
             steam_latest_ts = max(mod.updated_ts, mod.created_ts)
-            ow_latest_ts = max(
-                _parse_ow_datetime(ow_mod.get("file_updated_at") or ow_mod.get("date_update_file")),
-                _parse_ow_datetime(ow_mod.get("updated_at") or ow_mod.get("date_edit")),
-                _parse_ow_datetime(ow_mod.get("created_at") or ow_mod.get("date_creation")),
-            )
+            ow_latest_ts = ow_last_edit_ts(ow_mod)
             return steam_latest_ts > ow_latest_ts
 
     def _download_mod_archive(self, mod: SourceModProtocol) -> Optional[Path]:

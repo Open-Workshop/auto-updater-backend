@@ -145,20 +145,10 @@ def parse_ow_datetime(value: str | None) -> int:
 def ow_last_edit_ts(ow_mod: Optional[Dict[str, Any]]) -> int:
     if not ow_mod:
         return 0
-    latest = 0
-    for keys in (
-        ("updated_at", "date_edit"),
-        ("file_updated_at", "date_update_file"),
-        ("created_at", "date_creation"),
-    ):
-        for key in keys:
-            value = ow_mod.get(key)
-            if not isinstance(value, str):
-                continue
-            ts = parse_ow_datetime(value)
-            if ts > latest:
-                latest = ts
-            break
+    latest = max(
+        parse_ow_datetime(ow_mod.get(key))
+        for key in ("created_at", "updated_at", "file_published_at", "file_replaced_at")
+    )
     return latest
 
 

@@ -200,14 +200,16 @@ class HttpClientTests(unittest.TestCase):
         client.session = _RecordingSession(
             [
                 _FakeResponse(201, payload={"id": 101}),
+                _FakeResponse(201, payload={"id": 301}),
                 _FakeResponse(
                     201,
                     payload={
-                        "id": "job-1",
+                        "id": "job-1", "build_id": 401,
                         "transfer_url": "https://storage.example.com/transfer/upload?token=t",
                         "ws_url": "https://storage.example.com/transfer/ws/job-1?token=t",
                     },
                 ),
+                _FakeResponse(200),
             ]
         )
         client._upload_file_to_storage = Mock(return_value=_FakeResponse(200))  # type: ignore[method-assign]
@@ -226,9 +228,14 @@ class HttpClientTests(unittest.TestCase):
         )
 
         self.assertEqual(mod_id, 101)
-        self.assertEqual(len(client.session.calls), 2)
+        self.assertEqual(len(client.session.calls), 4)
         create_method, create_url, create_kwargs = client.session.calls[0]
-        upload_method, upload_url, upload_kwargs = client.session.calls[1]
+        upload_method, upload_url, upload_kwargs = client.session.calls[2]
+        self.assertEqual(client.session.calls[1][1], "https://example.com/mods/101/versions")
+        self.assertEqual(client.session.calls[3][1], "https://example.com/mods/101/builds/401/publish")
+        self.assertEqual(upload_kwargs["json"]["version_id"], 301)
+        self.assertEqual(upload_kwargs["json"]["filename"], "archive.zip")
+        self.assertTrue(upload_kwargs["json"]["request_id"])
         self.assertEqual((create_method, create_url), ("post", "https://example.com/mods"))
         self.assertEqual(create_kwargs["json"]["game_id"], 123)
         self.assertEqual(create_kwargs["json"]["name"], "Example")
@@ -240,77 +247,48 @@ class HttpClientTests(unittest.TestCase):
         self.assertEqual(upload_kwargs["json"]["owner_id"], 101)
         self.assertEqual(upload_kwargs["json"]["mode"], "create")
 
-    def test_ow_client_get_mod_dependencies_accepts_dependency_objects(self) -> None:
+    def test_build_relations_send_only_changes_and_chain_revisions(self) -> None:
         client = OWClient("https://example.com", "demo", "secret", timeout=5, retries=0, retry_backoff=0.0)
-        client.session = _RecordingSession(
-            [
-                _FakeResponse(
-                    200,
-                    payload={
-                        "count": 2,
-                        "items": [
-                            {"mod_id": 11, "optional": True},
-                            {"dependence": 12, "optional": False},
-                        ],
-                    },
-                )
-            ]
-        )
+        rules = [
+            {"id": 1, "target_mod_id": 10, "kind": "required"},
+            {"id": 2, "target_mod_id": 11, "kind": "required"},
+            {"id": 3, "target_mod_id": 12, "kind": "optional"},
+            {"id": 4, "target_mod_id": 13, "kind": "required", "lower_version_id": 53},
+            {"id": 5, "target_mod_id": 14, "kind": "conflict"},
+            {"warning": "PRIVATE_TARGET"},
+        ]
+        build = {"id": 42, "status": "published", "relations": rules, "edit_revision": 5}
+        client.session = _RecordingSession([
+            _FakeResponse(200, payload={"items": [{"builds": [build]}]}),
+            _FakeResponse(200, payload={"revision": 6}),
+            _FakeResponse(200, payload={"revision": 7}),
+        ])
+        desired = {10: "required", 11: "optional", **dict.fromkeys(range(100, 355), "required")}
+        client.sync_build_relations(7, desired, conflicts=False, prune=True)
+        a, b = client.session.calls[1:]
+        self.assertEqual(a[:2], ("patch", "https://example.com/mods/7/builds/42"))
+        self.assertEqual(a[2]["json"]["revision"], 5)
+        changes = a[2]["json"]["relations"]
+        self.assertEqual(changes["update"], [{"id": 2, "kind": "optional"}])
+        self.assertEqual(changes["remove"], [3])
+        self.assertEqual(len(changes["add"]), 254)
+        self.assertEqual(b[2]["json"], {"revision": 6, "relations": {
+            "add": [{"target_mod_id": 354, "kind": "required"}],
+        }})
 
-        dep_ids = client.get_mod_dependencies(7)
-
-        self.assertEqual(dep_ids, [11, 12])
-        method, url, kwargs = client.session.calls[0]
-        self.assertEqual((method, url), ("get", "https://example.com/mods/7/dependencies"))
-        self.assertEqual(kwargs, {})
-
-    def test_ow_client_get_mod_dependency_links_serializes_optional_flags(self) -> None:
+    def test_mirror_skips_custom_conflicts_and_rejects_multiple_builds(self) -> None:
         client = OWClient("https://example.com", "demo", "secret", timeout=5, retries=0, retry_backoff=0.0)
-        client.session = _RecordingSession(
-            [
-                _FakeResponse(
-                    200,
-                    payload={
-                        "count": 2,
-                        "items": [
-                            {"mod_id": 11, "optional": True},
-                            {"dependence": 12, "optional": False},
-                        ],
-                    },
-                )
-            ]
-        )
-
-        dependency_links = client.get_mod_dependency_links(7)
-
-        self.assertEqual(dependency_links, [(11, True), (12, False)])
-        method, url, kwargs = client.session.calls[0]
-        self.assertEqual((method, url), ("get", "https://example.com/mods/7/dependencies"))
-        self.assertEqual(kwargs, {})
-
-    def test_ow_client_get_mod_conflicts_accepts_conflict_objects(self) -> None:
-        client = OWClient("https://example.com", "demo", "secret", timeout=5, retries=0, retry_backoff=0.0)
-        client.session = _RecordingSession(
-            [
-                _FakeResponse(
-                    200,
-                    payload={
-                        "count": 2,
-                        "items": [
-                            {"mod_id": 11},
-                            {"conflict": 12},
-                        ],
-                    },
-                )
-            ]
-        )
-
-        conflict_ids = client.get_mod_conflicts(7)
-
-        self.assertEqual(conflict_ids, [11, 12])
-        method, url, kwargs = client.session.calls[0]
-        self.assertEqual((method, url), ("get", "https://example.com/mods/7/conflicts"))
-        self.assertEqual(kwargs["params"]["scope"], "outgoing")
+        build = {"id": 42, "status": "published", "edit_revision": 7, "relations": [
+            {"id": 3, "kind": "unstable", "target_mod_id": 15},
+        ]}
+        client.session = _RecordingSession([
+            _FakeResponse(200, payload={"items": [{"builds": [build]}]}),
+            _FakeResponse(200, payload={"items": [{"builds": [build, build]}]}),
+        ])
+        client.sync_build_relations(7, {15: "conflict"}, conflicts=True, prune=True)
+        with self.assertRaises(RuntimeError):
+            client.sync_build_relations(7, {}, conflicts=True, prune=True)
+        self.assertEqual(len(client.session.calls), 2)
 
     def test_ow_client_upsert_mod_with_existing_id_uses_edit_path(self) -> None:
         client = OWClient("https://example.com", "demo", "secret", timeout=5, retries=0, retry_backoff=0.0)
@@ -319,10 +297,11 @@ class HttpClientTests(unittest.TestCase):
             [
                 _FakeResponse(200, payload={"authors": {"25": {"owner": False}}}),
                 _FakeResponse(200, payload={"id": 17}),
+                _FakeResponse(200, payload={"items": [{"builds": [{"id": 99, "status": "published"}]}]}),
                 _FakeResponse(
                     201,
                     payload={
-                        "id": "job-3",
+                        "id": "job-3", "build_id": 99,
                         "transfer_url": "https://storage.example.com/transfer/upload?token=t",
                         "ws_url": "https://storage.example.com/transfer/ws/job-3?token=t",
                     },
@@ -347,10 +326,11 @@ class HttpClientTests(unittest.TestCase):
 
         self.assertEqual(mod_id, 17)
         self.assertFalse(created)
-        self.assertEqual(len(client.session.calls), 3)
+        self.assertEqual(len(client.session.calls), 4)
         self.assertEqual(client.session.calls[0][:2], ("get", "https://example.com/mods/17"))
         patch_method, patch_url, patch_kwargs = client.session.calls[1]
-        upload_method, upload_url, upload_kwargs = client.session.calls[2]
+        upload_method, upload_url, upload_kwargs = client.session.calls[3]
+        self.assertEqual(upload_kwargs["json"]["build_id"], 99)
         self.assertEqual((patch_method, patch_url), ("patch", "https://example.com/mods/17"))
         self.assertEqual(patch_kwargs["json"]["game_id"], 123)
         self.assertEqual(patch_kwargs["json"]["name"], "Example")
@@ -358,44 +338,6 @@ class HttpClientTests(unittest.TestCase):
         self.assertNotIn("source_id", patch_kwargs["json"])
         self.assertEqual((upload_method, upload_url), ("post", "https://example.com/uploads"))
         self.assertEqual(upload_kwargs["json"]["mode"], "replace")
-
-    def test_ow_client_conflict_crud_uses_manager_association_contract(self) -> None:
-        client = OWClient("https://example.com", "demo", "secret", timeout=5, retries=0, retry_backoff=0.0)
-        client.session = _RecordingSession(
-            [
-                _FakeResponse(204),
-                _FakeResponse(204),
-            ]
-        )
-
-        client.add_mod_conflict(7, 13)
-        deleted = client.delete_mod_conflict(7, 13)
-
-        self.assertTrue(deleted)
-        self.assertEqual(
-            client.session.calls,
-            [
-                ("post", "https://example.com/mods/7/conflicts/13", {}),
-                ("delete", "https://example.com/mods/7/conflicts/13", {}),
-            ],
-        )
-
-    def test_ow_client_upsert_mod_dependency_uses_optional_flag(self) -> None:
-        client = OWClient("https://example.com", "demo", "secret", timeout=5, retries=0, retry_backoff=0.0)
-        client.session = _RecordingSession([_FakeResponse(204)])
-
-        client.upsert_mod_dependency(7, 13, optional=True)
-
-        self.assertEqual(
-            client.session.calls,
-            [
-                (
-                    "put",
-                    "https://example.com/mods/7/dependencies/13",
-                    {"json": {"optional": True}},
-                )
-            ],
-        )
 
     def test_ow_client_add_resource_file_uses_manager_upload_contract(self) -> None:
         client = OWClient("https://example.com", "demo", "secret", timeout=5, retries=0, retry_backoff=0.0)

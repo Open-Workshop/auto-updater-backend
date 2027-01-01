@@ -5,6 +5,7 @@ import json
 import logging
 import random
 import time
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
@@ -931,29 +932,7 @@ class OWClient:
             )
         mod_id = self.extract_id(response)
         if mod_id is not None:
-            upload_response = self.request(
-                "post",
-                "/uploads",
-                json={
-                    "kind": "mod_archive",
-                    "owner_type": "mod",
-                    "owner_id": mod_id,
-                    "mode": "create",
-                    "format": Path(file_path).suffix.lstrip(".").lower() or "zip",
-                },
-                allow_redirects=False,
-            )
-            if not self.is_success(upload_response):
-                raise RuntimeError(
-                    "Failed to create mod upload job: "
-                    f"{upload_response.status_code} {upload_response.text}"
-                )
-            upload_result = self._upload_file_to_storage(upload_response, file_path)
-            if not self.is_success(upload_result):
-                raise RuntimeError(
-                    "Failed to upload mod file: "
-                    f"{upload_result.status_code} {upload_result.text}"
-                )
+            self._upload_archive(mod_id, file_path, None)
             return _result(mod_id, True)
         mod_id = self._find_mod_by_source_with_wait(source, source_id)
         if mod_id is not None:
@@ -1065,29 +1044,7 @@ class OWClient:
                 f"Failed to edit mod {mod_id}: {response.status_code} {response.text}"
             )
         if file_path:
-            file_response = self.request(
-                "post",
-                "/uploads",
-                json={
-                    "kind": "mod_archive",
-                    "owner_type": "mod",
-                    "owner_id": mod_id,
-                    "mode": "replace",
-                    "format": Path(file_path).suffix.lstrip(".").lower() or "zip",
-                },
-                allow_redirects=False,
-            )
-            if not self.is_success(file_response):
-                raise RuntimeError(
-                    f"Failed to start mod file update {mod_id}: "
-                    f"{file_response.status_code} {file_response.text}"
-                )
-            upload_response = self._upload_file_to_storage(file_response, file_path)
-            if not self.is_success(upload_response):
-                raise RuntimeError(
-                    f"Failed to update mod file {mod_id}: "
-                    f"{upload_response.status_code} {upload_response.text}"
-                )
+            self._upload_archive(mod_id, file_path, self._mirror_build(mod_id))
         return True
 
     def list_tags(
@@ -1214,118 +1171,87 @@ class OWClient:
                 (response.text or "")[:200],
             )
 
-    def get_mod_dependencies(self, mod_id: int) -> List[int]:
-        response = self.request("get", f"/mods/{mod_id}/dependencies")
-        if response.status_code == 404:
-            return []
-        response.raise_for_status()
-        payload = response.json()
-        dep_ids: List[int] = []
-        for item in _response_items(payload):
-            if isinstance(item, dict):
-                dep_id = item.get("id") or item.get("mod_id") or item.get("dependence")
-            else:
-                dep_id = item
-            if dep_id is not None:
-                dep_ids.append(int(dep_id))
-        return dep_ids
+    def _mirror_build(self, mod_id: int) -> dict | None:
+        # External mirrors own a single release. Never guess which variant to overwrite.
+        result = self.request("get", f"/mods/{mod_id}/versions", params={"editor": True, "limit": 2})
+        result.raise_for_status()
+        versions = result.json()["items"]
+        if not versions:
+            return None
+        if len(versions) == 1:
+            builds = versions[0]["builds"]
+            if not builds and versions[0]["status"] == "draft":
+                return None
+            if len(builds) == 1 and builds[0]["status"] == "published":
+                return builds[0]
+        raise RuntimeError(f"Mod {mod_id} does not have a single published mirror build")
 
-    def add_mod_dependency(self, mod_id: int, dep_id: int) -> None:
-        response = self.request("post", f"/mods/{mod_id}/dependencies/{dep_id}")
-        if not self.is_success(response):
-            logging.warning(
-                "Failed to add dependency %s to mod %s: %s %s",
-                dep_id,
-                mod_id,
-                response.status_code,
-                (response.text or "")[:200],
+    def _upload_archive(self, mod_id: int, file_path, build: dict | None) -> None:
+        path = Path(file_path)
+        data = {
+            "kind": "mod_archive", "owner_type": "mod", "owner_id": mod_id,
+            "request_id": uuid.uuid4().hex, "format": path.suffix[1:].lower(),
+            "filename": path.name,
+        }
+        if build is None:
+            # Retry a failed first transfer without allocating another version.
+            version = self.request(
+                "post", f"/mods/{mod_id}/versions",
+                json={"name": "Без номера", "request_id": f"mirror-initial-{mod_id}"},
             )
+            version.raise_for_status()
+            data.update(mode="create", version_id=version.json()["id"])
+        else:
+            data.update(mode="replace", build_id=build["id"])
+        job = self.request("post", "/uploads", json=data, allow_redirects=False)
+        if not self.is_success(job):
+            raise RuntimeError(f"Failed to prepare archive for {mod_id}: {job.status_code}")
+        build_id = job.json()["build_id"]
+        if build is not None and build_id != build["id"]:
+            raise RuntimeError(f"Unexpected upload target for mod {mod_id}")
+        result = self._upload_file_to_storage(job, path)
+        if not self.is_success(result):
+            raise RuntimeError(f"Failed to upload archive for {mod_id}: {result.status_code}")
+        if build is None:
+            self.request("post", f"/mods/{mod_id}/builds/{build_id}/publish", json={}).raise_for_status()
 
-    def upsert_mod_dependency(self, mod_id: int, dep_id: int, *, optional: bool = False) -> None:
-        response = self.request(
-            "put",
-            f"/mods/{mod_id}/dependencies/{dep_id}",
-            json={"optional": bool(optional)},
-        )
-        if not self.is_success(response):
-            logging.warning(
-                "Failed to update dependency %s on mod %s: %s %s",
-                dep_id,
-                mod_id,
-                response.status_code,
-                (response.text or "")[:200],
+    def sync_build_relations(
+        self, mod_id: int, desired: dict[int, str], *, conflicts: bool, prune: bool,
+    ) -> None:
+        build = self._mirror_build(mod_id)
+        if build is None:
+            raise RuntimeError(f"No published build for mod {mod_id}")
+        kinds = {"conflict", "unstable"} if conflicts else {"required", "optional"}
+        pending = {key: value for key, value in desired.items() if key != mod_id}
+        changes = []
+        for rule in build["relations"]:
+            if rule.get("kind") not in kinds or rule.get("warning"):
+                continue
+            target = rule["target_mod_id"]
+            wanted = pending.pop(target, None)
+            # A source cannot describe author-defined constraints or advisory conflicts.
+            if rule["kind"] == "unstable" or any(rule.get(key) for key in (
+                "any_of_group_id", "target_build_id", "lower_version_id", "upper_version_id",
+                "target_build_tag_ids", "target_load_order",
+            )):
+                continue
+            if wanted is None:
+                if prune:
+                    changes.append(("remove", rule["id"]))
+            elif wanted != rule["kind"]:
+                changes.append(("update", {"id": rule["id"], "kind": wanted}))
+        changes.extend(("add", {"target_mod_id": key, "kind": kind}) for key, kind in pending.items())
+        revision = build["edit_revision"]
+        for start in range(0, len(changes), 256):
+            delta = {}
+            for action, value in changes[start:start + 256]:
+                delta.setdefault(action, []).append(value)
+            response = self.request(
+                "patch", f"/mods/{mod_id}/builds/{build['id']}",
+                json={"revision": revision, "relations": delta},
             )
-
-    def delete_mod_dependency(self, mod_id: int, dep_id: int) -> bool:
-        response = self.request("delete", f"/mods/{mod_id}/dependencies/{dep_id}")
-        if self.is_success(response) or response.status_code in (404, 409, 412):
-            return True
-        logging.warning(
-            "Failed to delete dependency %s from mod %s: %s %s",
-            dep_id,
-            mod_id,
-            response.status_code,
-            (response.text or "")[:200],
-            )
-        return False
-
-    def get_mod_dependency_links(self, mod_id: int) -> List[tuple[int, bool]]:
-        response = self.request("get", f"/mods/{mod_id}/dependencies")
-        if response.status_code == 404:
-            return []
-        response.raise_for_status()
-        payload = response.json()
-        dependency_links: List[tuple[int, bool]] = []
-        for item in _response_items(payload):
-            if isinstance(item, dict):
-                dep_id = item.get("mod_id") or item.get("id") or item.get("dependence")
-                optional = bool(item.get("optional", False))
-            else:
-                dep_id = item
-                optional = False
-            if dep_id is not None:
-                dependency_links.append((int(dep_id), optional))
-        return dependency_links
-
-    def get_mod_conflicts(self, mod_id: int, scope: str = "outgoing") -> List[int]:
-        response = self.request("get", f"/mods/{mod_id}/conflicts", params={"scope": scope})
-        if response.status_code == 404:
-            return []
-        response.raise_for_status()
-        payload = response.json()
-        conflict_ids: List[int] = []
-        for item in _response_items(payload):
-            if isinstance(item, dict):
-                conflict_id = item.get("id") or item.get("mod_id") or item.get("conflict")
-            else:
-                conflict_id = item
-            if conflict_id is not None:
-                conflict_ids.append(int(conflict_id))
-        return conflict_ids
-
-    def add_mod_conflict(self, mod_id: int, conflict_id: int) -> None:
-        response = self.request("post", f"/mods/{mod_id}/conflicts/{conflict_id}")
-        if not self.is_success(response):
-            logging.warning(
-                "Failed to add conflict %s to mod %s: %s %s",
-                conflict_id,
-                mod_id,
-                response.status_code,
-                (response.text or "")[:200],
-            )
-
-    def delete_mod_conflict(self, mod_id: int, conflict_id: int) -> bool:
-        response = self.request("delete", f"/mods/{mod_id}/conflicts/{conflict_id}")
-        if self.is_success(response) or response.status_code in (404, 409, 412):
-            return True
-        logging.warning(
-            "Failed to delete conflict %s from mod %s: %s %s",
-            conflict_id,
-            mod_id,
-            response.status_code,
-            (response.text or "")[:200],
-        )
-        return False
+            response.raise_for_status()
+            revision = response.json()["revision"]
 
     def get_mod_resources(self, mod_id: int) -> List[Dict[str, Any]]:
         def fetch(page: int) -> Dict[str, Any]:
@@ -1634,22 +1560,6 @@ def ow_add_mod_tag(api: OWClient, mod_id: int, tag_id: int) -> None:
 
 def ow_delete_mod_tag(api: OWClient, mod_id: int, tag_id: int) -> None:
     api.delete_mod_tag(mod_id, tag_id)
-
-
-def ow_get_mod_dependencies(api: OWClient, mod_id: int) -> List[int]:
-    return api.get_mod_dependencies(mod_id)
-
-
-def ow_add_mod_dependency(api: OWClient, mod_id: int, dep_id: int) -> None:
-    api.add_mod_dependency(mod_id, dep_id)
-
-
-def ow_upsert_mod_dependency(api: OWClient, mod_id: int, dep_id: int, *, optional: bool = False) -> None:
-    api.upsert_mod_dependency(mod_id, dep_id, optional=optional)
-
-
-def ow_delete_mod_dependency(api: OWClient, mod_id: int, dep_id: int) -> bool:
-    return api.delete_mod_dependency(mod_id, dep_id)
 
 
 def ow_get_mod_resources(api: OWClient, mod_id: int) -> List[Dict[str, Any]]:

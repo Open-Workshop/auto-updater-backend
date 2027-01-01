@@ -354,11 +354,11 @@ class DependencyManager:
             )
         return normalized
 
-    def _current_dependency_map(self, ow_mod_id: int) -> Dict[int, bool]:
-        current_dep_map: Dict[int, bool] = {}
-        for dep_id, optional in self.api.get_mod_dependency_links(ow_mod_id):
-            current_dep_map[int(dep_id)] = bool(optional)
-        return current_dep_map
+    def _sync(self, mod_id: int, desired: dict[int, bool], prune: bool) -> None:
+        self.api.sync_build_relations(
+            mod_id, {key: "optional" if optional else "required" for key, optional in desired.items()},
+            conflicts=False, prune=prune,
+        )
 
     def sync_dependencies(
         self,
@@ -389,17 +389,8 @@ class DependencyManager:
                     missing_sources.append(dep_source_id)
                     self.enqueue_metadata(dep_source_id)
 
-            current_dep_map = self._current_dependency_map(ow_mod_id)
-            for dep_id, optional in desired_dep_ids.items():
-                if current_dep_map.get(dep_id) != optional:
-                    self.api.upsert_mod_dependency(ow_mod_id, dep_id, optional=optional)
-
-            allow_prune = self.prune and deps_ok and not missing_sources
-            if allow_prune:
-                for dep_id in current_dep_map:
-                    if dep_id not in desired_dep_ids:
-                        self.api.delete_mod_dependency(ow_mod_id, dep_id)
-            elif self.prune and not deps_ok:
+            self._sync(ow_mod_id, desired_dep_ids, self.prune and deps_ok and not missing_sources)
+            if self.prune and not deps_ok:
                 OW_LOG.debug(
                     "Skip dependency prune for %s due to Steam scrape failure",
                     ow_mod_id,
@@ -435,20 +426,9 @@ class DependencyManager:
                         desired_dep_ids[int(dep_mod.get("id"))] = dep_item.optional
                     else:
                         missing_sources.append(dep_item.source_id)
-                current_dep_map = self._current_dependency_map(ow_mod_id)
-                updates = {
-                    dep_id: optional for dep_id, optional in desired_dep_ids.items()
-                    if current_dep_map.get(dep_id) != optional
-                }
-                removals = []
-                if self.prune and deps_ok and not missing_sources:
-                    removals = [dep_id for dep_id in current_dep_map if dep_id not in desired_dep_ids]
-                can_update = not (updates or removals) or self.api.can_sync_mod(ow_mod_id)
+                can_update = self.api.can_sync_mod(ow_mod_id)
                 if can_update:
-                    for dep_id, optional in updates.items():
-                        self.api.upsert_mod_dependency(ow_mod_id, dep_id, optional=optional)
-                    for dep_id in removals:
-                        self.api.delete_mod_dependency(ow_mod_id, dep_id)
+                    self._sync(ow_mod_id, desired_dep_ids, self.prune and deps_ok and not missing_sources)
                 if not missing_sources or not can_update:
                     with self._lock:
                         if self.pending_dependency_links.get(ow_mod_id) == info:
@@ -516,15 +496,10 @@ class ConflictManager:
                     missing_sources.append(conflict_source_id)
                     self.enqueue_metadata(conflict_source_id)
 
-            current_conflict_ids = self.api.get_mod_conflicts(ow_mod_id)
-            for conflict_id in desired_conflict_ids:
-                if conflict_id not in current_conflict_ids:
-                    self.api.add_mod_conflict(ow_mod_id, conflict_id)
-            allow_prune = self.prune and not missing_sources
-            if allow_prune:
-                for conflict_id in current_conflict_ids:
-                    if conflict_id not in desired_conflict_ids:
-                        self.api.delete_mod_conflict(ow_mod_id, conflict_id)
+            self.api.sync_build_relations(
+                ow_mod_id, dict.fromkeys(desired_conflict_ids, "conflict"), conflicts=True,
+                prune=self.prune and not missing_sources,
+            )
 
             if missing_sources:
                 with self._lock:
@@ -554,18 +529,12 @@ class ConflictManager:
                         desired_conflict_ids.append(int(conflict_mod.get("id")))
                     else:
                         missing_sources.append(conflict_source_id)
-                current_conflict_ids = self.api.get_mod_conflicts(ow_mod_id)
-                additions = [conflict_id for conflict_id in desired_conflict_ids if conflict_id not in current_conflict_ids]
-                removals = []
-                allow_prune = self.prune and not missing_sources
-                if allow_prune:
-                    removals = [conflict_id for conflict_id in current_conflict_ids if conflict_id not in desired_conflict_ids]
-                can_update = not (additions or removals) or self.api.can_sync_mod(ow_mod_id)
+                can_update = self.api.can_sync_mod(ow_mod_id)
                 if can_update:
-                    for conflict_id in additions:
-                        self.api.add_mod_conflict(ow_mod_id, conflict_id)
-                    for conflict_id in removals:
-                        self.api.delete_mod_conflict(ow_mod_id, conflict_id)
+                    self.api.sync_build_relations(
+                        ow_mod_id, dict.fromkeys(desired_conflict_ids, "conflict"), conflicts=True,
+                        prune=self.prune and not missing_sources,
+                    )
                 if not missing_sources or not can_update:
                     with self._lock:
                         if self.pending_conflict_links.get(ow_mod_id) == info:
