@@ -92,7 +92,8 @@ class ManifestTests(unittest.TestCase):
 
     def test_archive_selection_and_limits(self):
         path = self.archive({"wrapper/ABOUT/about.XML": RIM, "wrapper/1.6/About/About.xml": b"wrong"})
-        self.assertEqual(read_archive("rimworld", path), parse(RIM))
+        self.assertIsNone(read_archive("rimworld", path))
+        self.assertEqual(read_archive("rimworld", path, root_only=False), parse(RIM))
         for files in [
             {"a/About/About.xml": RIM, "b/About/About.xml": RIM},
             {"../About/About.xml": RIM},
@@ -188,12 +189,14 @@ class ManifestTests(unittest.TestCase):
         self.assertFalse(obj.deps[0].rule.version)
         self.assertTrue(obj.deps[1].optional)
         self.assertEqual(obj.conflicts, ["A"])
-        game.remember(obj)
+        game.remember_build(mod.item_id, obj.manifest, 42, None)
         cached = payload(mod)
+        cached.ow_mod = {"build_id": 42}
         game.enrich(cached)
         self.assertEqual(cached.conflicts, ["A"])
         mod.version = "1.2.4"
         fresh = payload(mod)
+        fresh.ow_mod = {"build_id": 43}
         game.enrich(fresh)
         self.assertFalse(fresh.conflicts)
         mod.version = "1.2.3"
@@ -222,21 +225,22 @@ class ManifestTests(unittest.TestCase):
         self.assertEqual(len(obj.deps), 2)
         self.assertFalse(obj.deps_ok)
         self.assertEqual(obj.build_tags[0].tags, ["1.6", "1.7"])
-        game.remember(obj)
+        game.remember_build(mod.item_id, obj.manifest, 42, None)
         game.defer(23, obj)
         other = payload(SteamMod("123", page_ok=True))
         other.manifest = Manifest(package="old.mod")
-        game.remember(other)
+        game.remember_build(other.mod.item_id, other.manifest, int(other.mod.item_id), None)
         self.assertEqual(list(game.resolved_after_scan()), [(23, obj.deps, ["123"])])
         read = payload(mod)
+        read.ow_mod = {"build_id": 42}
         game.enrich(read)
         self.assertEqual(read.conflicts, ["123"])
         other.mod.item_id = "124"
-        game.remember(other)
+        game.remember_build(other.mod.item_id, other.manifest, int(other.mod.item_id), None)
         game.enrich(read)
         self.assertFalse(read.conflicts)
         mod.updated_ts += 1
-        game.enrich(read)
+        game.enrich(read, use_cache=False)
         self.assertIsNone(read.manifest)
         self.assertFalse(read.build_tags)
         self.assertFalse(read.deps_ok)

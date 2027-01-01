@@ -41,6 +41,7 @@ RUN chmod +x /app/start.sh \
     && chown -R steam:steam /data
 
 USER steam
+RUN python - < tests/test_mirror_import.py
 
 EXPOSE 8080
 

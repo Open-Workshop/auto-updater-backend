@@ -55,9 +55,11 @@ def _tar_manifest(path: Path, suffix: str, root_only: bool) -> bytes | None:
     return raw
 
 
-def read_archive(game: str, path: Path, *, root_only: bool = False) -> Manifest | None:
-    """Set root_only for archives built from an installed directory, e.g. Steam Workshop."""
+def read_archive(game: str, path: Path, *, root_only: bool | None = None) -> Manifest | None:
+    """RimWorld uses the installed root. Only opt into a wrapper for a known distribution layout."""
     suffix, parse = _READERS[game]
+    if root_only is None:
+        root_only = game == "rimworld"
     try:
         if path.name.endswith(".tar.zst"):
             raw = _tar_manifest(path, suffix, root_only)

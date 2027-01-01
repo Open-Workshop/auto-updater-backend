@@ -12,13 +12,13 @@ from collections import Counter
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
-from urllib.parse import unquote, urlsplit
+from urllib.parse import urlsplit
 
 import requests
 
 from factorio.factorio_mod import FactorioModLoader
 from manifests import Manifest, read_archive
-from ow.bbcode import bbcode_to_text, markdown_to_bbcode
+from ow.bbcode import bbcode_to_text, damaged_description, markdown_to_bbcode, normalize_link
 from ow.ow_api import OWClient
 from steam.steam_mod import _unwrap_steam_linkfilter_url
 from sync.game_metadata import GameMetadata
@@ -34,17 +34,10 @@ def clean_steam_links(text: str) -> str:
     """Strip only the generated suffix matching the actual link, outside code samples."""
     def link(match):
         raw, title, label = match.groups()
-        try:
-            if re.match(r"^https?%3A%2F%2F", raw, re.I):
-                raw = unquote(raw, errors="strict")
-            target = _unwrap_steam_linkfilter_url(raw)
-            url = urlsplit(target)
-            if (url.scheme not in ("https", "http") or not url.hostname or url.username
-                    or any(ord(c) < 32 for c in target) or chr(92) in target):
-                return match[0]
-        except ValueError:
+        target = normalize_link(raw, steam_link=_unwrap_steam_linkfilter_url)
+        if not target:
             return match[0]
-        target = target.replace("[", "%5B").replace("]", "%5D").replace(" ", "%20")
+        url = urlsplit(target)
         suffix = f"[{label}]" if label and label.casefold() != url.hostname else ""
         return f"[url={target}]{title}[/url]{suffix}"
 
@@ -80,7 +73,7 @@ def manifest_for(game, entry, root):
     path = entry.path(root)
     if not path.is_file():
         return None
-    data = read_archive(game, path, root_only=game == "rimworld")
+    data = read_archive(game, path)
     if data and game == "factorio" and data.package != entry.item:
         logging.warning("Package mismatch on build %d", entry.build)
         return None
@@ -93,7 +86,7 @@ def card_changes(api, card, source, manifest):
         old = card.get("description") or ""
         cleaned = clean_steam_links(old)
         summary = card.get("short_description") or ""
-        if cleaned != old and len(cleaned) <= 10000:
+        if cleaned != old and len(cleaned) <= 10000 and not damaged_description(cleaned):
             changes["description"] = cleaned
         if "[/" in summary or "[url=" in summary or "[img]" in summary or "[*]" in summary:
             text = bbcode_to_text(cleaned or clean_steam_links(summary))
@@ -108,12 +101,12 @@ def card_changes(api, card, source, manifest):
 
 
 class Importer:
-    def __init__(self, api, game, directory):
+    def __init__(self, api, game, directory, *, mirror_root=None):
         self.api = api
         self.game = game
         self.source = "steam" if game == 2 else "factorio"
         self.root = directory
-        self.metadata = GameMetadata(self.source, 294100 if game == 2 else 0, game, directory)
+        self.metadata = GameMetadata(self.source, 294100 if game == 2 else 0, game, mirror_root or directory)
         self.metadata.preload(api)
         if self.metadata.builtins != self.metadata.local.keys():
             raise RuntimeError("Missing or ambiguous curated DLC cards")
@@ -142,7 +135,7 @@ class Importer:
                 return "no_page"
             rendered = markdown_to_bbcode(page.description, base="https://mods.factorio.com/")
             _, _, text = self.api.limit_mod_fields(card["name"], "", rendered)
-            if not text or "@@MDPLACEHOLDER_" in text:
+            if not text or damaged_description(text):
                 return "unresolved_text"
             changes["description"] = text
         if changes:
@@ -179,6 +172,7 @@ class Importer:
         if not data:
             return "no_manifest"
         build = card["builds"][0]
+        self.metadata.remember_build(entry.item, data, entry.build, build.get("file_replaced_at"))
         deps, conflicts = {}, set()
         if not self.metadata._merge(entry.item, data.requirements, deps, conflicts):
             self.counters["incomplete"] += 1
@@ -246,6 +240,7 @@ def main():
     parser.add_argument("stage", choices=("cards", "rules", "text"))
     parser.add_argument("--game", type=int, required=True, choices=(2, 10))
     parser.add_argument("--root", type=Path, required=True)
+    parser.add_argument("--mirror-root", type=Path, help="Seed the paused mirror's cache during rules import")
     parser.add_argument("--pilot", action="store_true")
     args = parser.parse_args()
     root = args.root
@@ -260,7 +255,7 @@ def main():
                    timeout=45, retries=2, retry_backoff=3)
     api.login()
     api.load_limits()
-    importer = Importer(api, args.game, root)
+    importer = Importer(api, args.game, root, mirror_root=args.mirror_root)
     if args.stage == "rules":
         if not (root / "extracted").exists():
             raise RuntimeError("Wait for the complete package index")

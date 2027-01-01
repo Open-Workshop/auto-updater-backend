@@ -98,7 +98,9 @@ class GameMetadata:
     def _cached(self, item: str) -> dict:
         try:
             data = json.loads(self._cache_path(item).read_bytes())
-            if not isinstance(data, dict) or not isinstance(data.get("requirements"), list):
+            if (not isinstance(data, dict) or not isinstance(data.get("requirements"), list)
+                    or not isinstance(data.get("game_versions"), list) or not isinstance(data.get("build"), int)
+                    or "replaced" not in data):
                 raise TypeError("unknown manifest cache format")
             return data
         except FileNotFoundError:
@@ -107,23 +109,17 @@ class GameMetadata:
             log.warning("Ignoring manifest cache for %s: %s", item, exc)
             return {}
 
-    def remember(self, payload: ModPayload) -> None:
-        if not self.game:
-            return
-        item = str(payload.mod.item_id)
-        if self.game == "rimworld" and not item.isdecimal():
-            return
-        manifest = payload.manifest
-        if manifest is None:
-            # Successful upload of a file without a usable manifest invalidates its old package.
-            try:
-                self._cache_path(item).unlink(missing_ok=True)
-            except OSError as exc:
-                log.warning("Cannot invalidate manifest for %s: %s", item, exc)
-            self._update_package(item, "")
-            return
-        entry = asdict(manifest)
-        entry["updated"] = self._stamp(payload.mod)
+    def forget(self, item: str) -> None:
+        # A published file without a usable manifest invalidates its old package.
+        try:
+            self._cache_path(item).unlink(missing_ok=True)
+        except OSError as exc:
+            log.warning("Cannot invalidate manifest for %s: %s", item, exc)
+        self._update_package(item, "")
+
+    def remember_build(self, item: str, manifest: Manifest, build_id: int, replaced: str | None) -> None:
+        """A replace keeps the build id. Match the exact Manager timestamp as well."""
+        entry = {**asdict(manifest), "build": build_id, "replaced": replaced}
         try:
             self.directory.mkdir(parents=True, exist_ok=True)
             path = self._cache_path(item)
@@ -155,45 +151,43 @@ class GameMetadata:
             candidates = self._packages.get(rule.package)
             return next(iter(candidates)) if candidates and len(candidates) == 1 else ""
 
-    def _stamp(self, mod):
-        if self.game == "factorio":
-            return getattr(mod, "version", "")
-        return max(mod.updated_ts, mod.created_ts)
-
-    def _current_manifest(self, mod):
-        stamp = self._stamp(mod)
-        entry = self._cached(str(mod.item_id)) if stamp else {}
-        if not stamp or not entry or entry.pop("updated", None) != stamp:
+    def _current_manifest(self, item, ow_mod):
+        entry = self._cached(item)
+        if (not entry or entry.pop("build") != ow_mod["build_id"]
+                or entry.pop("replaced") != ow_mod.get("file_replaced_at")):
             return None
         try:
+            entry["game_versions"] = tuple(entry["game_versions"])
             entry["requirements"] = tuple(Requirement(**r) for r in entry["requirements"])
             return Manifest(**entry)
         except TypeError as exc:
-            log.warning("Invalid cached game metadata for %s: %s", mod.item_id, exc)
+            log.warning("Invalid cached game metadata for %s: %s", item, exc)
             return None
 
-    def enrich(self, payload: ModPayload, path: Path | None = None) -> None:
+    def enrich(self, payload: ModPayload, path: Path | None = None, *, use_cache: bool = True) -> None:
         """Combine page and file metadata for the same release, never older cached files."""
         if not self.game:
             return
         mod = payload.mod
         page = getattr(mod, "manifest", None)
-        manifest = (
-            read_archive(self.game, path, root_only=self.game == "rimworld")
-            if path else self._current_manifest(mod)
-        )
+        stored = bool(use_cache and not path and (payload.ow_mod or {}).get("build_id"))
+        manifest = None
+        if path:
+            manifest = read_archive(self.game, path)
+        elif stored:
+            manifest = self._current_manifest(str(mod.item_id), payload.ow_mod)
         if self.game == "factorio":
             if manifest:
                 if (manifest.package and manifest.package != mod.item_id) or (
-                    manifest.version and manifest.version != mod.version
+                    path and manifest.version and manifest.version != mod.version
                 ):
                     raise RuntimeError(f"Factorio archive identity mismatch for {mod.item_id} {mod.version}")
-                if page:
+                if page and manifest.version == mod.version:
                     if not manifest.complete:
                         combined = {r.package: r for r in (*page.requirements, *manifest.requirements)}
                         manifest = replace(manifest, requirements=tuple(combined.values()))
                     manifest = replace(manifest, game_versions=manifest.game_versions or page.game_versions)
-            else:
+            elif not stored:
                 manifest = page
         payload.manifest = manifest
         versions = list(manifest.game_versions) if manifest else []
@@ -202,6 +196,11 @@ class GameMetadata:
         payload.deps_ok = getattr(mod, "page_ok", payload.deps_ok)
         payload.build_tags = []
         conflicts = set(getattr(mod, "conflicts", []))
+        if self.game == "factorio" and stored and not manifest:
+            # The portal only describes its latest release, which may differ from the stored file.
+            deps.clear()
+            conflicts.clear()
+            payload.deps_ok = False
         if self.game == "rimworld":
             if not versions:
                 versions = [v for v in payload.tags if re.fullmatch(r"\d{1,4}\.\d{1,4}", v, re.ASCII)]

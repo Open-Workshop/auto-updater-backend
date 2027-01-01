@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Callable
-from urllib.parse import urljoin, urlsplit
+from urllib.parse import unquote, urljoin, urlsplit
 
 from markdown_it import MarkdownIt
 from selectolax.lexbor import LexborHTMLParser, LexborNode
@@ -29,23 +29,46 @@ _TOKEN = re.compile(
 )
 
 
+_ENCODED_SCHEME = re.compile(r"^https?%3A%2F%2F", re.I)
+_DAMAGED = re.compile(r"@@MDPLACEHOLDER_\d+@@|\[(?:url=|img])https?%3A%2F%2F", re.I)
+_CODE = re.compile(r"(\[code].*?\[/code]|`[^`\n]*`)", re.I | re.S)
+
+
+def damaged_description(text: str) -> bool:
+    """Don't publish converter artifacts. Literal examples inside code are valid."""
+    return any(_DAMAGED.search(part) for part in _CODE.split(text)[::2])
+
+
+def normalize_link(raw: str | None, *, base: str = "", steam_link: Callable[[str], str] | None = None) -> str:
+    """Only decode an encoded outer URL, never escapes belonging to its path or query."""
+    if not raw:
+        return ""
+
+    def decode_outer(value: str) -> str:
+        if _ENCODED_SCHEME.match(value):
+            value = unquote(value, errors="strict")
+        if any(ord(c) < 32 for c in value) or "\\" in value:
+            raise ValueError("Invalid URL character")
+        return value
+
+    try:
+        url = urljoin(base, decode_outer(raw.strip()))
+        if steam_link:
+            url = decode_outer(steam_link(url))
+        parsed = urlsplit(url)
+        if parsed.scheme not in {"https", "http"} or not parsed.hostname or parsed.username is not None:
+            return ""
+    except ValueError:
+        return ""
+    return url.replace("[", "%5B").replace("]", "%5D").replace(" ", "%20")
+
+
 def html_to_bbcode(text: str, *, base: str = "", steam_link: Callable[[str], str] | None = None) -> str:
     if not text:
         return ""
 
     def link(raw: str | None) -> str:
-        if not raw:
-            return ""
-        try:
-            url = urljoin(base, raw.strip())
-            if steam_link:
-                url = steam_link(url)
-            parsed = urlsplit(url)
-            if parsed.scheme not in {"https", "http"} or not parsed.hostname:
-                return ""
-        except ValueError:
-            return ""
-        return url.replace("[", "%5B").replace("]", "%5D").replace(" ", "%20")
+        return normalize_link(raw, base=base, steam_link=steam_link)
 
     def render(node: LexborNode, depth: int = 0, in_list: bool = False) -> str:
         tag = node.tag

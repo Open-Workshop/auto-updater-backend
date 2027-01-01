@@ -21,7 +21,7 @@ from factorio.factorio_mod import (
     list_factorio_mod_names,
 )
 from kube.workload_auth import ARCHIVE_TOKEN, authorization_header
-from ow.bbcode import bbcode_to_text, markdown_to_bbcode
+from ow.bbcode import bbcode_to_text, damaged_description, markdown_to_bbcode
 from ow.ow_api import ApiClient
 from steam.depot_downloader import download_mod_archive
 from steam.steam_api import (
@@ -924,6 +924,8 @@ class ModSyncer:
         )
 
     def _apply_manifest(self, payload: ModPayload, archive: Path) -> None:
+        if self.metadata.game == "rimworld":
+            payload.mod.version = ""
         self.metadata.enrich(payload, archive)
         self._apply_manifest_fields(payload)
 
@@ -933,33 +935,22 @@ class ModSyncer:
             return
         if manifest.description and (not getattr(payload.mod, "description", "")
                                      or payload.description == payload.title):
-            payload.description = self.adapter.render_description(manifest.description)
-            payload.title, payload.short_desc, payload.description = self.api.limit_mod_fields(
-                payload.title, bbcode_to_text(payload.description) or payload.title, payload.description
-            )
+            rendered = self.adapter.render_description(manifest.description)
+            if not damaged_description(rendered):
+                payload.title, payload.short_desc, payload.description = self.api.limit_mod_fields(
+                    payload.title, bbcode_to_text(rendered) or payload.title, rendered
+                )
         if not getattr(payload.mod, "git_url", "") and re.match(
                 r"^https://(?:github\.com|gitlab\.com|codeberg\.org)/[^/]+/[^/]+", manifest.homepage):
             payload.mod.git_url = manifest.homepage
-        if manifest.version:
+        if manifest.version and self.metadata.game == "rimworld":
             payload.mod.version = manifest.version
 
     def _process_metadata_update(self, item_id: str, payload: ModPayload) -> None:
         if payload.ow_mod_id is None:
             return
         api = self._worker_api()
-        # A replacement keeps the build ID. Only accept its matching offline export.
-        # Never rename an old file from the current public page alone.
-        build_id = (payload.ow_mod or {}).get("build_id")
-        archive = None
-        if self.metadata.game and build_id:
-            directory = self.mirror_root / "backfill" / str(self.game_id)
-            replacement = payload.ow_mod.get("file_replaced_at")
-            if replacement:
-                directory /= str(parse_ow_datetime(replacement))
-            archive = next((p for ext in (".zip", ".tar.zst")
-                            if (p := directory / f"{int(build_id)}{ext}").is_file()), None)
-            if archive:
-                self._apply_manifest(payload, archive)
+        # Historical version names are only assigned by the verified archive import.
         OW_LOG.info("Updating OW mod %s metadata", payload.ow_mod_id)
         git_url = self.adapter.source_git_url(payload.mod)
         with start_span(
@@ -984,15 +975,6 @@ class ModSyncer:
             )
         if not updated:
             return
-        if build_id and payload.manifest and payload.manifest.version:
-            if not api.name_existing_release(
-                payload.ow_mod_id, build_id, payload.manifest.version,
-                file_replaced_at=payload.ow_mod.get("file_replaced_at"),
-            ):
-                OW_LOG.warning("Skipping stale build metadata for mod %s", payload.ow_mod_id)
-                return
-        if archive:
-            self.metadata.remember(payload)
         self._sync_related(payload.ow_mod_id, payload)
 
     def _process_file_update(
@@ -1072,7 +1054,17 @@ class ModSyncer:
                 if not api.can_sync_mod(ow_mod_id):
                     return
 
-            self.metadata.remember(payload)
+            if self.metadata.game and payload.manifest:
+                current = api.get_mod_by_source(self.source_name, item_id)
+                if not current or current.get("id") != ow_mod_id or not current.get("build_id"):
+                    OW_LOG.warning("Cannot confirm published build for %s", ow_mod_id)
+                    return
+                self.mod_index.set(str(item_id), current)
+                self.metadata.remember_build(
+                    item_id, payload.manifest, current["build_id"], current.get("file_replaced_at")
+                )
+            elif self.metadata.game:
+                self.metadata.forget(item_id)
             self._sync_related(int(ow_mod_id), payload)
         finally:
             self._notify_archive_done(item_id)
@@ -1139,7 +1131,11 @@ class ModSyncer:
             )
 
         description = self.adapter.render_description(raw_description)
-        short_desc = bbcode_to_text(self.adapter.render_description(summary) if summary else description) or title
+        rendered_summary = self.adapter.render_description(summary) if summary else description
+        if damaged_description(description) or damaged_description(rendered_summary):
+            self.source_log.warning("Skipping %s with damaged description markup", workshop_id)
+            return None
+        short_desc = bbcode_to_text(rendered_summary) or title
         title, short_desc, description = self.api.limit_mod_fields(
             title, short_desc, description
         )
@@ -1203,7 +1199,8 @@ class ModSyncer:
             is_new=ow_mod_id is None,
             conflicts=page_conflicts,
         )
-        self.metadata.enrich(payload)
+        if self.metadata.game:
+            self.metadata.enrich(payload, use_cache=not self._needs_file_update(mod, ow_mod))
         if payload.manifest:
             self._apply_manifest_fields(payload)
         self.dependency_manager.queue_missing_sources([dep.source_id for dep in payload.deps])

@@ -67,10 +67,10 @@ class SteamModTagParsingTests(unittest.TestCase):
         <div class="workshopItemTitle">Example Mod</div>
         <div class="rightDetailsBlock">
           <div data-panel='{"type":"PanelGroup"}' class="workshopTags">
-            <span class="workshopTagsTitle">Vehicles:</span><a>Vehicle</a>
+            <span class="workshopTagsTitle">Vehicles:</span><a href="/workshop/browse/?requiredtags%5B%5D=Vehicle">Vehicle</a>
           </div>
           <div class="workshopTags">
-            <span class="workshopTagsTitle">Tags:</span><a>v1.15.9</a>
+            <span class="workshopTagsTitle">Tags:</span><a href="/workshop/browse/?requiredtags[]=v1.15.9">v1.15.9</a>
           </div>
         </div>
         """

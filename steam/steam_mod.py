@@ -18,7 +18,7 @@ from aiohttp_socks import ProxyConnector
 from aiohttp_socks._errors import ProxyConnectionError, ProxyError, ProxyTimeoutError
 from selectolax.lexbor import LexborHTMLParser as HTMLParser
 
-from ow.bbcode import html_to_bbcode
+from ow.bbcode import html_to_bbcode, normalize_link
 from core.proxy_catalog import allocator
 from core.proxy_stats import proxy_error_type, record_proxy_request
 from core.http_utils import ProxyPool, RetryPolicy, is_dns_error, mask_proxy, parse_proxy_url
@@ -161,7 +161,6 @@ class SteamMod:
             logo_node.attributes.get("src") if logo_node else ""
         )
 
-        tags: List[str] = []
         tag_groups: List[SourceTagGroup] = []
         size_text = ""
         created_at = ""
@@ -169,30 +168,18 @@ class SteamMod:
         created_ts = 0
         updated_ts = 0
 
-        right_blocks = parser.css("div.rightDetailsBlock")
-        tag_blocks = parser.css("div.rightDetailsBlock div.workshopTags")
-        if tag_blocks:
-            for block in tag_blocks:
-                group_name, group_tags = _parse_workshop_tag_block(block)
-                if not group_tags:
-                    continue
-                tags.extend(group_tags)
-                # Steam also wraps ordinary tags in a generic "Tags" block.
-                # Other named blocks are still valid categories.
-                if group_name and group_name.casefold() != "tags":
-                    tag_groups.append(SourceTagGroup(group_name, group_tags))
-        elif right_blocks:
-            tag_nodes = right_blocks[0].css("a")
-            tag_values = [_clean_text(node.text()) for node in tag_nodes if node.text()]
-            tags = _dedupe_keep_order([t for t in tag_values if t])
-        tags = _dedupe_keep_order(tags)
+        # Steam omits the tag panel entirely for untagged mods. The next panel
+        # can contain arbitrary links, e.g. the localized "view" changelog link.
+        for block in parser.css("div.rightDetailsBlock div.workshopTags"):
+            group_name, group_tags = _parse_workshop_tag_block(block)
+            if group_tags and group_name and group_name.casefold() != "tags":
+                tag_groups.append(SourceTagGroup(group_name, group_tags))
+        tags = _workshop_tags(parser, "div.rightDetailsBlock a[href]")
 
-        if len(right_blocks) > 1:
-            stat_nodes = right_blocks[1].css(
-                "div.detailsStatsContainerRight div.detailsStatRight"
-            )
-            stats = [_clean_text(node.text()) for node in stat_nodes if node.text()]
-            size_text = stats[0] if len(stats) > 0 else ""
+        stats_block = parser.css_first("div.rightDetailsBlock div.detailsStatsContainerRight")
+        if stats_block:
+            stats = [_clean_text(node.text()) for node in stats_block.css("div.detailsStatRight")]
+            size_text = stats[0] if stats else ""
             created_at = stats[1] if len(stats) > 1 else ""
             updated_at = stats[2] if len(stats) > 2 else ""
             created_ts = _parse_steam_date(created_at)
@@ -789,10 +776,7 @@ def _clean_description(value: str | None) -> str:
 
 def _normalize_steam_linkfilter_urls(value: str) -> str:
     def replace(match: re.Match[str]) -> str:
-        try:
-            return _unwrap_steam_linkfilter_url(match.group(0))
-        except ValueError:
-            return match.group(0)
+        return normalize_link(match.group(0), steam_link=_unwrap_steam_linkfilter_url)
 
     return _STEAM_LINKFILTER_URL_RE.sub(replace, value)
 
@@ -841,11 +825,28 @@ def _clean_tag_group_name(value: str | None) -> str:
     return rendered
 
 
+def _workshop_tags(node, selector: str) -> List[str]:
+    values = []
+    for link in node.css(selector):
+        try:
+            url = urlparse(link.attributes["href"])
+        except (ValueError, KeyError):
+            continue
+        if url.scheme not in {"", "http", "https"} or url.hostname not in {None, "steamcommunity.com"}:
+            continue
+        if url.path.rstrip("/") != "/workshop/browse":
+            continue
+        if not parse_qs(url.query).get("requiredtags[]"):
+            continue
+        if value := _clean_text(link.text()):
+            values.append(value)
+    return _dedupe_keep_order(values)
+
+
 def _parse_workshop_tag_block(node) -> tuple[str, List[str]]:
     title_node = node.css_first("span.workshopTagsTitle")
     group_name = _clean_tag_group_name(title_node.text() if title_node else "")
-    tag_values = [_clean_text(tag.text()) for tag in node.css("a") if tag.text()]
-    return group_name, _dedupe_keep_order([tag for tag in tag_values if tag])
+    return group_name, _workshop_tags(node, "a[href]")
 
 
 def _parse_steam_date(value: str | None) -> int:

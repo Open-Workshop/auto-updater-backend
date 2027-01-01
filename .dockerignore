@@ -4,7 +4,8 @@
 __pycache__/
 *.pyc
 .pytest_cache/
-tests/
+tests/*
+!tests/test_mirror_import.py
 charts/
 scripts/
 docs/
