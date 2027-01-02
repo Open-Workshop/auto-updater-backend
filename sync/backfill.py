@@ -123,7 +123,7 @@ class Importer:
                 self.targets[entry.item] = entry.mod
             if self.source == "steam":
                 data = manifest_for(self.metadata.game, entry, self.root)
-                self.metadata._update_package(entry.item, data.package if data else "", data.aliases if data else ())
+                self.metadata.index_manifest(entry.item, data)
 
     def update_text(self, entry, card, data):
         changes = card_changes(self.api, card, self.source, data)

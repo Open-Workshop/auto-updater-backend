@@ -368,6 +368,32 @@ class MirrorImportTests(unittest.TestCase):
         self.assertEqual(game._target(rule), "102")
         self.assertEqual(game._target(Requirement("Legacy", "optional")), "")
 
+    def test_zomboid_pack_requires_an_explicit_link_in_backfill_and_mirror(self):
+        source = Entry(10, 7, 0, "101", 1, 1)
+        with ZipFile(source.path(self.root), "w") as archive:
+            archive.writestr("mods/Bicycle/mod.info", "id=BicycleMod\nrequire=Wheel")
+            archive.writestr("mods/Clock/mod.info", "id=Clock")
+        data = manifest_for("zomboid", source, self.root)
+        self.assertFalse(data.complete)
+        importer = Importer(self.api, 5, self.root)
+        importer.index([source])
+        live = GameMetadata("steam", 108600, 5, self.root)
+        live.remember_build("101", data, 7, None)
+        restored = GameMetadata("steam", 108600, 5, self.root)
+        restored.preload(self.api)
+        for game in (importer.metadata, live, restored):
+            for package in ("BicycleMod", "Clock"):
+                rule = Requirement(package, "required")
+                self.assertEqual(game._target(rule), "")
+                self.assertEqual(game._target(replace(rule, kind="conflict")), "")
+                self.assertEqual(game._target(replace(rule, url="steam://url/CommunityFilePage/101")), "101")
+                deps = {"101": SourceDependency("101")}
+                self.assertFalse(game.merge_requirements("45", [rule], deps, set()))
+                self.assertEqual(list(deps), ["101"])
+            game.index_manifest("101", Manifest(package="Clock"))
+            self.assertEqual(game._target(Requirement("Clock", "required")), "101")
+            self.assertEqual(game._target(Requirement("BicycleMod", "required")), "")
+
     def test_zomboid_late_duplicate_never_writes_a_tentative_match(self):
         for explicit, duplicate, replaced in ((False, True, False), (True, True, False),
                                              (False, False, False), (False, False, True)):

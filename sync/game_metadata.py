@@ -104,6 +104,7 @@ class GameMetadata:
         self.local: dict[str, dict] = {}
         self._packages: dict[str, set[str]] = defaultdict(set)
         self._index: dict[str, tuple[str, ...]] = {}
+        self._needs_explicit_target: set[str] = set()
         self._lock = threading.Lock()
         self._deferred: dict[int, PendingRules] = {}
 
@@ -113,7 +114,10 @@ class GameMetadata:
                 if path.stem.isdecimal():
                     entry = self._cached(path.stem)
                     if entry and entry.get("package"):
-                        self._update_package(path.stem, entry["package"], tuple(entry.get("aliases", ())))
+                        self._update_package(
+                            path.stem, entry["package"], tuple(entry.get("aliases", ())),
+                            complete=entry.get("complete") is True,
+                        )
         if not self.builtins:
             return
         # A local source_id alone is not unique. Only accept cards curated by the game owner.
@@ -172,15 +176,28 @@ class GameMetadata:
             tmp.replace(path)
         except OSError as exc:
             log.warning("Cannot cache manifest for %s: %s", item, exc)
-        self._update_package(item, manifest.package, manifest.aliases)
+        self.index_manifest(item, manifest)
 
-    def _update_package(self, item: str, package: str, aliases: tuple[str, ...] = ()) -> None:
+    def index_manifest(self, item: str, manifest: Manifest | None) -> None:
+        if manifest is None:
+            self._update_package(item, "")
+        else:
+            self._update_package(item, manifest.package, manifest.aliases, complete=manifest.complete)
+
+    def _update_package(
+        self, item: str, package: str, aliases: tuple[str, ...] = (), *, complete: bool = False,
+    ) -> None:
         if self.game not in INDEXED_GAMES:
             return
         with self._lock:
+            self._needs_explicit_target.discard(item)
             for previous in self._index.pop(item, ()):
                 self._packages[previous].discard(item)
             if package:
+                # A module inside a heterogeneous server pack does not identify the
+                # pack as its publisher. Still count it when detecting duplicate IDs.
+                if self.game == "zomboid" and aliases and not complete:
+                    self._needs_explicit_target.add(item)
                 self._index[item] = (package, *aliases)
                 for key in self._index[item]:
                     self._packages[key].add(item)
@@ -198,7 +215,10 @@ class GameMetadata:
                     return explicit if packages and (rule.package == explicit or rule.package in packages) else ""
                 return explicit if rule.package in self._index.get(explicit, (rule.package,)) else ""
             candidates = self._packages.get(rule.package)
-            return next(iter(candidates)) if candidates and len(candidates) == 1 else ""
+            if not candidates or len(candidates) != 1:
+                return ""
+            item = next(iter(candidates))
+            return "" if item in self._needs_explicit_target else item
 
     def _current_manifest(self, item, ow_mod):
         entry = self._cached(item)
