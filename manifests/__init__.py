@@ -1,13 +1,14 @@
-"""Read a single game manifest from ZIP uploads or exported tar.zst files, never extracting arbitrary files."""
+"""Read game manifests from ZIP uploads or exported tar.zst files, never extracting arbitrary files."""
 
 import logging
+import stat
 import tarfile
 import zlib
 from pathlib import Path
 from xml.etree.ElementTree import ParseError
 from zipfile import ZIP_DEFLATED, ZIP_STORED, BadZipFile, ZipFile
 
-from . import factorio, rimworld
+from . import factorio, rimworld, stormworks, zomboid
 from .model import Manifest, Requirement
 
 try:
@@ -55,12 +56,52 @@ def _tar_manifest(path: Path, suffix: str, root_only: bool) -> bytes | None:
     return raw
 
 
+def _multi_manifest(path: Path, reader) -> Manifest | None:
+    files = {}
+    total = 0
+
+    def collect(name, size, regular, open_entry):
+        nonlocal total
+        name = name.replace(chr(92), "/").casefold().removeprefix("./")
+        limit = reader.limit(name)
+        if not limit or any(part in {"", ".", ".."} for part in name.split("/")):
+            return
+        prefix = reader is stormworks and limit == stormworks.HEADER_BYTES
+        total += min(size, limit)
+        if (not regular or name in files or size < 0 or (not prefix and size > limit)
+                or len(files) >= 64 or total > _MAX_BYTES):
+            raise ValueError("Ambiguous, unsupported or oversized manifest set")
+        with open_entry() as stream:
+            raw = stream.read(min(size, limit))
+        if len(raw) != min(size, limit):
+            raise ValueError("Truncated manifest")
+        files[name] = raw
+
+    if path.name.endswith(".tar.zst"):
+        with tarfile.open(path, "r|zst", stream=True) as archive:
+            for index, entry in enumerate(archive):
+                if index >= 100_000 or entry.offset_data + entry.size > 2 * 1024**3:
+                    raise ValueError("archive exceeds scan budget")
+                collect(entry.name, entry.size, entry.isfile(), lambda: archive.extractfile(entry))
+    else:
+        with ZipFile(path) as archive:
+            if len(archive.infolist()) > 100_000:
+                raise ValueError("archive exceeds scan budget")
+            for entry in archive.infolist():
+                regular = (not entry.flag_bits & 1 and not stat.S_ISLNK(entry.external_attr >> 16)
+                           and entry.compress_type in {ZIP_STORED, ZIP_DEFLATED})
+                collect(entry.filename, entry.file_size, regular, lambda: archive.open(entry))
+    return reader.parse(files) if files else None
+
+
 def read_archive(game: str, path: Path, *, root_only: bool | None = None) -> Manifest | None:
     """RimWorld uses the installed root. Only opt into a wrapper for a known distribution layout."""
-    suffix, parse = _READERS[game]
     if root_only is None:
         root_only = game == "rimworld"
     try:
+        if game in {"zomboid", "stormworks"}:
+            return _multi_manifest(path, zomboid if game == "zomboid" else stormworks)
+        suffix, parse = _READERS[game]
         if path.name.endswith(".tar.zst"):
             raw = _tar_manifest(path, suffix, root_only)
             return parse(raw) if raw is not None else None

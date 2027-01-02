@@ -1,6 +1,9 @@
 """Regression cases for the regular mirror, with only the HTTP transport stubbed."""
 
+import io
 import json
+import sys
+import tarfile
 import tempfile
 import unittest
 from pathlib import Path
@@ -8,7 +11,8 @@ from unittest.mock import Mock
 from zipfile import ZipFile
 
 from factorio.factorio_mod import FactorioMod
-from manifests import Manifest, Requirement
+from manifests import Manifest, Requirement, read_archive
+from sync.game_metadata import GameMetadata, build_tags
 from ow.ow_api import OWClient
 from steam.steam_mod import SteamMod
 from sync.backfill import Entry, clean_steam_links, manifest_for
@@ -197,6 +201,105 @@ class MirrorImportTests(unittest.TestCase):
             else:
                 mirror._apply_manifest(payload, path)
                 self.assertEqual([d.source_id for d in payload.deps], ["quality"])
+
+    def read_game(self, game, files):
+        path = self.root / "multifile.zip"
+        with ZipFile(path, "w") as archive:
+            for name, value in files.items():
+                archive.writestr(name, value)
+        return read_archive(game, path)
+
+    def test_zomboid_branches_do_not_turn_game_version_into_release(self):
+        # Same module in multiple branches, with independent game constraints.
+        base = "id=Combat\nversion=42\nincompatible=\\Other\nrequire=\\Core\n"
+        m = self.read_game("zomboid", {
+            "mods/A/common/mod.info": "id=Overridden\nrequire=Unused",
+            "mods/A/42.12/mod.info": base + "versionMin=42.12\nloadModAfter=Core",
+            "mods/A/42.16/mod.info": base + "versionMin=42.16\nrequire=Extras",
+            "mods/A/backup/mod.info": "id=Ignore",
+        })
+        self.assertEqual((m.package, m.aliases, m.version, m.game_versions), ("Combat", (), "", ("Build 42",)))
+        self.assertEqual(m.requirements, (Requirement("Core", "required"), Requirement("Other", "conflict")))
+        self.assertFalse(m.complete)
+        self.assertEqual(build_tags("zomboid", m, ["Build 41"])[0].tags, ["Build 42"])
+
+    def test_zomboid_module_index_after_restart_and_duplicate_target(self):
+        game = GameMetadata("steam", 108600, 5, self.root)
+        m = self.read_game("zomboid", {
+            "mods/A/mod.info": "id=Core\nmodversion=1.1\nrequire=Bridge",
+            "mods/A/42/mod.info": "id=Core\nmodversion=1.1",
+            "mods/B/common/mod.info": "id=Bridge\nrenamedFromId=Legacy\nmodversion=1.1",
+        })
+        self.assertEqual(m.version, "1.1")
+        self.assertEqual(m.game_versions, ("Build 41", "Build 42"))
+        self.assertFalse(m.requirements)
+        for _ in range(2):
+            game.remember_build("101", m, 35, None)
+        game = GameMetadata("steam", 108600, 5, self.root)
+        game.preload(self.api)
+        self.api.request.assert_not_called()
+        for key in ("Bridge", "Core", "Legacy"):
+            self.assertEqual(game._target(Requirement(key, "required")), "101")
+        game.remember_build("102", Manifest(package="Bridge"), 36, None)
+        rule = Requirement("Bridge", "required")
+        self.assertEqual(game._target(rule), "")
+        game.forget("101")
+        self.assertEqual(game._target(rule), "102")
+        self.assertEqual(game._target(Requirement("Legacy", "optional")), "")
+
+    def test_zomboid_order_and_inconsistent_release(self):
+        rules = "id=A\nrequire=Lib,\\A\nloadModAfter=Lib\nloadModBefore=Extra\n"
+        m = self.read_game("zomboid", {
+            "mods/A/mod.info": rules + "modversion=1",
+            "mods/A/42/mod.info": rules + "modversion=2",
+        })
+        self.assertFalse(m.version)
+        self.assertEqual(m.requirements, (
+            Requirement("Extra", "optional", order="after", strength="required"),
+            Requirement("Lib", "required", order="before", strength="required"),
+        ))
+
+    def test_stormworks_header_types_and_repeated_build_tags(self):
+        for path, data, tag in [
+            ("vehicle.xml", '<vehicle data_version="3" bodies_id="4">' + " " * 20000, "Vehicle"),
+            ("microcontroller.xml", '<microprocessor name="Clock"/>', "Microcontroller"),
+            ("language.xml", '<meta name="example"/>', "Language"),
+            ("playlist/playlist.xml", '<playlist file_store="3"/>', "Mission"),
+            ("mod.xml", '<mod name="Demo" workshop_id="45"/>', "Mod"),
+        ]:
+            with self.subTest(path=path):
+                data = self.read_game("stormworks", {path: data, "script.lua": "ignored"})
+                self.assertEqual(data, Manifest(content_tags=(tag,)))
+                groups = build_tags("stormworks", data, ["Weapons", "v1.15.10"])
+                self.assertEqual([g.tags for g in groups], [["v1.15.10"], [tag]])
+        self.api._mirror_build = Mock(return_value={"id": 20, "tag_ids": [32, 621]})
+        self.api.sync_build_tags(5, [32, 621], {32})
+        self.api.request.assert_not_called()
+
+    def test_multi_manifest_limits(self):
+        for game, files in [
+            ("zomboid", {"mods/X/mod.info": "name=No ID"}),
+            ("zomboid", {"mods/X/mod.info": "id=A\n" + " " * 65536}),
+            ("zomboid", {"mods/X/mod.info": "id=A", "mods/x/MOD.INFO": "id=B"}),
+            ("zomboid", {"mods/../mod.info": "id=A"}),
+            ("stormworks", {"vehicle.xml": "<vehicle "}),
+            ("stormworks", {"vehicle.xml": "<other/>"}),
+            ("stormworks", {"mod.xml": "<mod>"}),
+            ("stormworks", {"mod.xml": "<!DOCTYPE mod><mod/>"}),
+            ("stormworks", {"script.lua": "ignored"}),
+        ]:
+            self.assertIsNone(self.read_game(game, files))
+
+    @unittest.skipUnless(sys.version_info >= (3, 14), "tar.zst needs Python 3.14")
+    def test_multifile_export_tar(self):
+        path = self.root / "game.tar.zst"
+        with tarfile.open(path, "w:zst") as tar:
+            for name, raw in [("mods/Demo/42/mod.info", b"id=A"), ("vehicle.xml", b"<vehicle/>")]:
+                info = tarfile.TarInfo(name)
+                info.size = len(raw)
+                tar.addfile(info, io.BytesIO(raw))
+        self.assertEqual(read_archive("zomboid", path).package, "A")
+        self.assertEqual(read_archive("stormworks", path).content_tags, ("Vehicle",))
 
 
 if __name__ == "__main__":

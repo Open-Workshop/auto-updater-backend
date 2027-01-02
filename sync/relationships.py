@@ -199,8 +199,8 @@ class TagManager:
         desired_tag_ids: List[int] = []
         resolved = True
         for tag_group in tag_groups:
-            group_id = self._resolve_group_id(tag_group.name)
-            if group_id is None:
+            group_id = self._resolve_group_id(tag_group.name) if tag_group.name else None
+            if tag_group.name and group_id is None:
                 resolved = False
                 continue
             ids, group_resolved = self._resolve_tag_ids(tag_group.tags, group_id=group_id)

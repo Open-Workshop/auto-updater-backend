@@ -24,6 +24,8 @@ class Manifest:
     description: str = ""
     homepage: str = ""
     complete: bool = True
+    aliases: tuple[str, ...] = ()
+    content_tags: tuple[str, ...] = ()
 
 
 def field_text(value: object, limit: int = 128) -> str:

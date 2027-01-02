@@ -924,7 +924,7 @@ class ModSyncer:
         )
 
     def _apply_manifest(self, payload: ModPayload, archive: Path) -> None:
-        if self.metadata.game == "rimworld":
+        if self.metadata.game in {"rimworld", "zomboid"}:
             payload.mod.version = ""
         self.metadata.enrich(payload, archive)
         self._apply_manifest_fields(payload)
@@ -943,7 +943,7 @@ class ModSyncer:
         if not getattr(payload.mod, "git_url", "") and re.match(
                 r"^https://(?:github\.com|gitlab\.com|codeberg\.org)/[^/]+/[^/]+", manifest.homepage):
             payload.mod.git_url = manifest.homepage
-        if manifest.version and self.metadata.game == "rimworld":
+        if manifest.version and self.metadata.game in {"rimworld", "zomboid"}:
             payload.mod.version = manifest.version
 
     def _process_metadata_update(self, item_id: str, payload: ModPayload) -> None:

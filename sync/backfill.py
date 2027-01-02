@@ -21,10 +21,11 @@ from manifests import Manifest, read_archive
 from ow.bbcode import bbcode_to_text, damaged_description, markdown_to_bbcode, normalize_link
 from ow.ow_api import OWClient
 from steam.steam_mod import _unwrap_steam_linkfilter_url
-from sync.game_metadata import GameMetadata
+from sync.game_metadata import GameMetadata, build_tags
 from sync.metadata import parse_ow_datetime
 from sync.relationships import TagManager
-from sync.state import SourceTagGroup
+
+STEAM_APPS = {1: 573090, 2: 294100, 5: 108600}
 
 _LINK = re.compile(r"\[url=([^\]\n]+)]((?:(?!\[url=|\[/url]).)*)\[/url](?:\[([a-z0-9._-]+\.[a-z0-9-]+)])?", re.I | re.S)
 _CODE = re.compile(r"(\[code].*?\[/code])", re.I | re.S)
@@ -104,9 +105,9 @@ class Importer:
     def __init__(self, api, game, directory, *, mirror_root=None):
         self.api = api
         self.game = game
-        self.source = "steam" if game == 2 else "factorio"
+        self.source = "steam" if game in STEAM_APPS else "factorio"
         self.root = directory
-        self.metadata = GameMetadata(self.source, 294100 if game == 2 else 0, game, mirror_root or directory)
+        self.metadata = GameMetadata(self.source, STEAM_APPS.get(game, 0), game, mirror_root or directory)
         self.metadata.preload(api)
         if self.metadata.builtins != self.metadata.local.keys():
             raise RuntimeError("Missing or ambiguous curated DLC cards")
@@ -122,7 +123,7 @@ class Importer:
             if self.source == "steam":
                 data = manifest_for(self.metadata.game, entry, self.root)
                 if data and data.package:
-                    self.metadata._update_package(entry.item, data.package)
+                    self.metadata._update_package(entry.item, data.package, data.aliases)
 
     def update_text(self, entry, card, data):
         changes = card_changes(self.api, card, self.source, data)
@@ -151,9 +152,9 @@ class Importer:
             ):
                 return "stale"
             self.counters["named"] += 1
-        if data and data.game_versions:
-            group = SourceTagGroup("Version", list(data.game_versions))
-            ids, complete = self.tags._resolve_grouped_tag_ids([group])
+        groups = build_tags(self.metadata.game, data, [tag["name"] for tag in card.get("tags", [])])
+        if groups:
+            ids, complete = self.tags._resolve_grouped_tag_ids(groups)
             if not complete:
                 self.counters["tag_unresolved"] += 1
             added = sorted(set(ids) - set(build["tag_ids"]))
@@ -162,6 +163,9 @@ class Importer:
                     "revision": build["edit_revision"], "tag_ids": {"add": added},
                 }).raise_for_status()
                 self.counters["tagged"] += 1
+        if data and self.metadata.game == "stormworks":
+            # Stormworks has no module ID index or second pass for relations.
+            self.metadata.remember_build(entry.item, data, entry.build, build.get("file_replaced_at"))
         changes = card_changes(self.api, card, self.source, data)
         if changes:
             self.api.request("patch", f"/mods/{entry.mod}", json=changes).raise_for_status()
@@ -205,6 +209,8 @@ class Importer:
             for i in range(0, len(pending), 25):
                 batch = pending[i:i+25]
                 fields = ["builds", "authors", "dates"]
+                if stage == "cards" and self.game in (1, 5):
+                    fields.append("tags")
                 if stage in ("text", "cards"):
                     fields.extend(["short_description", "description"])
                 response = self.api.request("get", "/mods", params={
@@ -238,7 +244,7 @@ class Importer:
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("stage", choices=("cards", "rules", "text"))
-    parser.add_argument("--game", type=int, required=True, choices=(2, 10))
+    parser.add_argument("--game", type=int, required=True, choices=(*STEAM_APPS, 10))
     parser.add_argument("--root", type=Path, required=True)
     parser.add_argument("--mirror-root", type=Path, help="Seed the paused mirror's cache during rules import")
     parser.add_argument("--pilot", action="store_true")
@@ -263,6 +269,7 @@ def main():
         api._version_boundary = lru_cache(maxsize=16384)(api._version_boundary)
     if args.pilot:
         pilot = {99, 316, 1711, 2227, 3216, 107412, 107593}
+        pilot.update({73785, 69102, 90175, 75738, 69862, 2345, 2352, 2354, 2404, 2424})
         if args.stage == "text":
             pilot.update({2, 20, 107354, 107434})
         entries = [e for e in entries if e.mod in pilot]

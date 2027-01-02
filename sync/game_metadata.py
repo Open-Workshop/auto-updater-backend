@@ -45,28 +45,48 @@ def workshop_id(link: str) -> str:
     return value if re.fullmatch(r"[1-9]\d{0,19}", value, re.ASCII) else ""
 
 
+STEAM_GAMES = {294100: "rimworld", 108600: "zomboid", 573090: "stormworks"}
+INDEXED_GAMES = {"rimworld", "zomboid"}
+
+
+def build_tags(game: str, manifest: Manifest | None, page_tags: list[str]) -> list[SourceTagGroup]:
+    versions = list(manifest.game_versions) if manifest else []
+    if not versions:
+        pattern = {
+            "rimworld": r"\d{1,4}\.\d{1,4}",
+            "zomboid": r"Build 4[0-2]",
+            "stormworks": r"v[0-9]{1,4}\.[0-9]{1,4}\.[0-9]{1,4}[a-z]?",
+        }.get(game)
+        if pattern:
+            versions = [v for v in page_tags if re.fullmatch(pattern, v, re.ASCII)]
+    groups = [SourceTagGroup("Version", versions)] if versions else []
+    if manifest and manifest.content_tags:
+        groups.append(SourceTagGroup("", list(manifest.content_tags)))
+    return groups
+
+
 class GameMetadata:
     def __init__(self, source: str, app_id: int, game_id: int, root: Path):
-        self.game = (
-            "factorio"
-            if source == "factorio"
-            else "rimworld"
-            if source == "steam" and app_id == 294100
-            else ""
-        )
+        self.game = STEAM_GAMES.get(app_id, "") if source == "steam" else ""
+        if source == "factorio":
+            self.game = "factorio"
         self.game_id = game_id
         self.directory = root / "manifests" / str(game_id) / source
-        self.builtins = (
-            set(RIMWORLD_DLC.values()) if self.game == "rimworld" else FACTORIO_DLC if self.game else set()
-        )
+        self.builtins = {"rimworld": set(RIMWORLD_DLC.values()), "factorio": FACTORIO_DLC}.get(self.game, set())
         self.local: dict[str, dict] = {}
         self._packages: dict[str, set[str]] = defaultdict(set)
-        self._index: dict[str, str] = {}
+        self._index: dict[str, tuple[str, ...]] = {}
         self._lock = threading.Lock()
         self._deferred: dict[int, tuple[str, tuple[Requirement, ...], list[SourceDependency], set[str]]] = {}
 
     def preload(self, api):
-        if not self.game:
+        if self.game in INDEXED_GAMES:
+            for path in self.directory.glob("*.json"):
+                if path.stem.isdecimal():
+                    entry = self._cached(path.stem)
+                    if entry and entry.get("package"):
+                        self._update_package(path.stem, entry["package"], tuple(entry.get("aliases", ())))
+        if not self.builtins:
             return
         # A local source_id alone is not unique. Only accept cards curated by the game owner.
         response = api.request("get", f"/games/{self.game_id}", params={"include": ["authors"]})
@@ -82,13 +102,6 @@ class GameMetadata:
             ):
                 candidates[mod["source_id"]].append(mod)
         self.local = {key: items[0] for key, items in candidates.items() if len(items) == 1}
-        if self.game == "rimworld":
-            for path in self.directory.glob("*.json"):
-                if path.stem.isdecimal():
-                    entry = self._cached(path.stem)
-                    if entry and entry.get("package"):
-                        self._index[path.stem] = entry["package"]
-                        self._packages[entry["package"]].add(path.stem)
 
     def _cache_path(self, item: str) -> Path:
         # Never use an external package name as a filesystem path.
@@ -100,7 +113,10 @@ class GameMetadata:
             data = json.loads(self._cache_path(item).read_bytes())
             if (not isinstance(data, dict) or not isinstance(data.get("requirements"), list)
                     or not isinstance(data.get("game_versions"), list) or not isinstance(data.get("build"), int)
-                    or "replaced" not in data):
+                    or any(not isinstance(data.get(key, []), list)
+                           or not all(isinstance(v, str) for v in data.get(key, []))
+                           for key in ("aliases", "content_tags"))
+                    or not isinstance(data.get("package", ""), str) or "replaced" not in data):
                 raise TypeError("unknown manifest cache format")
             return data
         except FileNotFoundError:
@@ -128,18 +144,18 @@ class GameMetadata:
             tmp.replace(path)
         except OSError as exc:
             log.warning("Cannot cache manifest for %s: %s", item, exc)
-        self._update_package(item, manifest.package)
+        self._update_package(item, manifest.package, manifest.aliases)
 
-    def _update_package(self, item: str, package: str) -> None:
-        if self.game != "rimworld":
+    def _update_package(self, item: str, package: str, aliases: tuple[str, ...] = ()) -> None:
+        if self.game not in INDEXED_GAMES:
             return
         with self._lock:
-            previous = self._index.pop(item, None)
-            if previous:
+            for previous in self._index.pop(item, ()):
                 self._packages[previous].discard(item)
             if package:
-                self._index[item] = package
-                self._packages[package].add(item)
+                self._index[item] = (package, *aliases)
+                for key in self._index[item]:
+                    self._packages[key].add(item)
 
     def _target(self, rule: Requirement) -> str:
         if rule.package in self.builtins or self.game == "factorio":
@@ -147,7 +163,7 @@ class GameMetadata:
         explicit = workshop_id(rule.url)
         with self._lock:
             if explicit:
-                return explicit if self._index.get(explicit, rule.package) == rule.package else ""
+                return explicit if rule.package in self._index.get(explicit, (rule.package,)) else ""
             candidates = self._packages.get(rule.package)
             return next(iter(candidates)) if candidates and len(candidates) == 1 else ""
 
@@ -157,7 +173,8 @@ class GameMetadata:
                 or entry.pop("replaced") != ow_mod.get("file_replaced_at")):
             return None
         try:
-            entry["game_versions"] = tuple(entry["game_versions"])
+            for key in ("game_versions", "content_tags", "aliases"):
+                entry[key] = tuple(entry.get(key, ()))
             entry["requirements"] = tuple(Requirement(**r) for r in entry["requirements"])
             return Manifest(**entry)
         except TypeError as exc:
@@ -190,11 +207,10 @@ class GameMetadata:
             elif not stored:
                 manifest = page
         payload.manifest = manifest
-        versions = list(manifest.game_versions) if manifest else []
         # Rebuild from the page when a real archive supersedes cached metadata.
         deps = {d.source_id: d for d in payload.deps if not d.rule}
         payload.deps_ok = getattr(mod, "page_ok", payload.deps_ok)
-        payload.build_tags = []
+        payload.build_tags = build_tags(self.game, manifest, payload.tags)
         conflicts = set(getattr(mod, "conflicts", []))
         if self.game == "factorio" and stored and not manifest:
             # The portal only describes its latest release, which may differ from the stored file.
@@ -202,15 +218,11 @@ class GameMetadata:
             conflicts.clear()
             payload.deps_ok = False
         if self.game == "rimworld":
-            if not versions:
-                versions = [v for v in payload.tags if re.fullmatch(r"\d{1,4}\.\d{1,4}", v, re.ASCII)]
             for app in getattr(mod, "dlc_app_ids", ()):
                 if key := RIMWORLD_DLC.get(app):
                     deps[key] = SourceDependency(key)
-            if not manifest:
-                payload.deps_ok = False
-        if versions:
-            payload.build_tags = [SourceTagGroup("Version", versions)]
+        if self.game in INDEXED_GAMES and not manifest:
+            payload.deps_ok = False
         if manifest:
             payload.deps_ok &= manifest.complete
             if self.game == "factorio":
@@ -244,7 +256,7 @@ class GameMetadata:
 
     def defer(self, mod_id: int, payload: ModPayload) -> None:
         if (
-            self.game == "rimworld"
+            self.game in INDEXED_GAMES
             and payload.manifest
             and not payload.deps_ok
             and any(not self._target(rule) for rule in payload.manifest.requirements)
