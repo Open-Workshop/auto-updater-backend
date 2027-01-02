@@ -5,6 +5,7 @@ import shutil
 import threading
 import time
 from datetime import datetime, timezone
+from itertools import islice
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Protocol
 
@@ -21,7 +22,6 @@ from factorio.factorio_mod import (
     list_factorio_mod_names,
 )
 from kube.workload_auth import ARCHIVE_TOKEN, authorization_header
-from ow.bbcode import bbcode_to_text, damaged_description, markdown_to_bbcode
 from ow.ow_api import ApiClient
 from steam.depot_downloader import download_mod_archive
 from steam.steam_api import (
@@ -29,7 +29,8 @@ from steam.steam_api import (
     steam_stats_reset,
     steam_stats_snapshot,
 )
-from sync.game_metadata import GameMetadata
+from sync.game_metadata import GameMetadata, manifest_repository
+from sync.metadata import mod_text
 from sync.state import (
     DownloadTask,
     ModIndex,
@@ -75,9 +76,6 @@ class ParserSyncAdapter(Protocol):
         ...
 
     def snapshot_stats(self) -> Dict[str, Any]:
-        ...
-
-    def render_description(self, text: str) -> str:
         ...
 
     def source_git_url(self, mod: SourceModProtocol) -> str | None:
@@ -132,9 +130,6 @@ class SteamWorkshopSyncAdapter:
 
     def snapshot_stats(self) -> Dict[str, Any]:
         return steam_stats_snapshot()
-
-    def render_description(self, text: str) -> str:
-        return text or ""
 
     def source_git_url(self, mod: SourceModProtocol) -> str | None:
         return getattr(mod, "git_url", "") or None
@@ -285,9 +280,6 @@ class FactorioSyncAdapter:
 
     def snapshot_stats(self) -> Dict[str, Any]:
         return {}
-
-    def render_description(self, text: str) -> str:
-        return markdown_to_bbcode(text, base="https://mods.factorio.com/")
 
     def source_git_url(self, mod: SourceModProtocol) -> str | None:
         git_url = str(getattr(mod, "git_url", "") or "").strip()
@@ -536,9 +528,10 @@ class ModSyncer:
                 if self.lookup_api is not None:
                     self.lookup_api.session.close()
                     self.lookup_api = None
-            for mod_id, deps, conflicts in self.metadata.resolved_after_scan():
-                if self.api.can_sync_mod(mod_id):
-                    self._sync_rules(mod_id, deps, conflicts, complete=False)
+            # An individual failed upload leaves the previous published archive in
+            # place. Only a stopped scan lacks the final package index.
+            if not self.stop_requested.is_set():
+                self._sync_deferred_rules()
             self.dependency_manager.retry_pending()
             self.conflict_manager.retry_pending()
             if self._worker_error is not None:
@@ -904,10 +897,31 @@ class ModSyncer:
         if payload.build_tags:
             tag_manager.sync_build_tags(mod_id, payload.build_tags)
         conflicts = payload.conflicts if payload.conflicts is not None else getattr(payload.mod, "conflicts", [])
-        self._sync_rules(mod_id, payload.deps, conflicts, complete=payload.deps_ok)
-        if self.options.sync_dependencies:
-            self.metadata.defer(mod_id, payload)
+        if not (self.options.sync_dependencies and self.metadata.defer(mod_id, payload)):
+            self._sync_rules(mod_id, payload.deps, conflicts, complete=payload.deps_ok)
         self._worker_resource_syncer().sync_resources(mod_id, payload.mod, payload.images, payload.images_incomplete)
+
+    def _sync_deferred_rules(self) -> None:
+        # A long scan can outlive a file replacement or an authorship change.
+        pending = self.metadata.resolved_after_scan()
+        while batch := list(islice(pending, 50)):
+            rows = self.api.get_mods_by_source_ids(self.source_name, [row[1] for row in batch])
+            current = {row["id"]: row for row in rows}
+            for mod_id, item, deps, conflicts, complete in batch:
+                row = current.get(mod_id)
+                expected = self.mod_index.get(item)
+                if (not row or not expected or not expected.get("build_id") or not self.api.is_mod_author(row)
+                        or row.get("condition") != "published" or str(row["source_id"]) != item
+                        or row.get("build_id") != expected["build_id"]
+                        or row.get("file_replaced_at") != expected.get("file_replaced_at")):
+                    OW_LOG.warning("Skipping deferred relations for changed OW mod %s", mod_id)
+                    continue
+                try:
+                    self._sync_rules(mod_id, deps, conflicts, complete=complete)
+                except (RuntimeError, requests.RequestException) as exc:
+                    OW_LOG.exception("Failed to synchronize relations for OW mod %s", mod_id)
+                    if self._worker_error is None:
+                        self._worker_error = exc
 
     def _sync_rules(self, mod_id: int, deps: list[SourceDependency], conflicts: list[str], *, complete: bool) -> None:
         # Dependencies first discovered in the archive may arrive after the producer exits.
@@ -933,16 +947,15 @@ class ModSyncer:
         manifest = payload.manifest
         if not manifest:
             return
-        if manifest.description and (not getattr(payload.mod, "description", "")
-                                     or payload.description == payload.title):
-            rendered = self.adapter.render_description(manifest.description)
-            if not damaged_description(rendered):
-                payload.title, payload.short_desc, payload.description = self.api.limit_mod_fields(
-                    payload.title, bbcode_to_text(rendered) or payload.title, rendered
-                )
-        if not getattr(payload.mod, "git_url", "") and re.match(
-                r"^https://(?:github\.com|gitlab\.com|codeberg\.org)/[^/]+/[^/]+", manifest.homepage):
-            payload.mod.git_url = manifest.homepage
+        if manifest.description and (not payload.description or payload.description == payload.title) and (
+            self.source_name != "factorio" or payload.is_new
+        ):
+            fields = mod_text(self.api, self.source_name, payload.title, manifest.description,
+                              getattr(payload.mod, "summary", ""))
+            if fields and fields[2]:
+                payload.title, payload.short_desc, payload.description = fields
+        if not getattr(payload.mod, "git_url", "") and (repository := manifest_repository(manifest)):
+            payload.mod.git_url = repository
         if manifest.version and self.metadata.game in {"rimworld", "zomboid"}:
             payload.mod.version = manifest.version
 
@@ -1130,15 +1143,11 @@ class ModSyncer:
                 [(getattr(group, "name", ""), list(getattr(group, "tags", []) or [])) for group in tag_groups],
             )
 
-        description = self.adapter.render_description(raw_description)
-        rendered_summary = self.adapter.render_description(summary) if summary else description
-        if damaged_description(description) or damaged_description(rendered_summary):
+        fields = mod_text(self.api, self.source_name, title, raw_description, summary)
+        if fields is None:
             self.source_log.warning("Skipping %s with damaged description markup", workshop_id)
             return None
-        short_desc = bbcode_to_text(rendered_summary) or title
-        title, short_desc, description = self.api.limit_mod_fields(
-            title, short_desc, description
-        )
+        title, short_desc, description = fields
 
         ow_mod = self.mod_index.get(str(workshop_id))
         ow_mod_id = int(ow_mod.get("id")) if ow_mod else None
@@ -1203,7 +1212,11 @@ class ModSyncer:
             self.metadata.enrich(payload, use_cache=not self._needs_file_update(mod, ow_mod))
         if payload.manifest:
             self._apply_manifest_fields(payload)
-        self.dependency_manager.queue_missing_sources([dep.source_id for dep in payload.deps])
+        # Optional packages from a save can number in the thousands. Resolve them
+        # against the mirror after the scan, without crawling the author's library.
+        self.dependency_manager.queue_missing_sources([
+            dep.source_id for dep in payload.deps if not dep.recommendation_only
+        ])
         self.conflict_manager.queue_missing_sources(payload.conflicts or [])
         return payload
 

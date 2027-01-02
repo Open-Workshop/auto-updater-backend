@@ -17,12 +17,12 @@ from urllib.parse import urlsplit
 import requests
 
 from factorio.factorio_mod import FactorioModLoader
-from manifests import Manifest, read_archive
-from ow.bbcode import bbcode_to_text, damaged_description, markdown_to_bbcode, normalize_link
+from manifests import Manifest
+from ow.bbcode import damaged_description, normalize_link
 from ow.ow_api import OWClient
 from steam.steam_mod import _unwrap_steam_linkfilter_url
-from sync.game_metadata import GameMetadata, build_tags
-from sync.metadata import parse_ow_datetime
+from sync.game_metadata import GameMetadata, ManifestMismatch, build_manifest, build_tags, manifest_repository
+from sync.metadata import mod_text, parse_ow_datetime
 from sync.relationships import TagManager
 
 STEAM_APPS = {1: 573090, 2: 294100, 5: 108600}
@@ -74,11 +74,11 @@ def manifest_for(game, entry, root):
     path = entry.path(root)
     if not path.is_file():
         return None
-    data = read_archive(game, path)
-    if data and game == "factorio" and data.package != entry.item:
-        logging.warning("Package mismatch on build %d", entry.build)
+    try:
+        return build_manifest(game, path, entry.item)
+    except ManifestMismatch as exc:
+        logging.warning("Ignoring build %d: %s", entry.build, exc)
         return None
-    return data
 
 
 def card_changes(api, card, source, manifest):
@@ -87,17 +87,18 @@ def card_changes(api, card, source, manifest):
         old = card.get("description") or ""
         cleaned = clean_steam_links(old)
         summary = card.get("short_description") or ""
-        if cleaned != old and len(cleaned) <= 10000 and not damaged_description(cleaned):
-            changes["description"] = cleaned
-        if "[/" in summary or "[url=" in summary or "[img]" in summary or "[*]" in summary:
-            text = bbcode_to_text(cleaned or clean_steam_links(summary))
-            _, short, _ = api.limit_mod_fields(card["name"], text, "")
-            if short and short != summary:
-                changes["short_description"] = short
-    if manifest and not card.get("git_url") and re.fullmatch(
-        r"https://(?:github\.com|gitlab\.com|codeberg\.org)/[\w.-]+/[\w./-]+", manifest.homepage
-    ):
-        changes["git_url"] = manifest.homepage
+        repair_short = any(tag in summary for tag in ("[/", "[url=", "[img]", "[*]"))
+        if cleaned != old or repair_short:
+            fields = mod_text(api, source, card["name"], cleaned, cleaned or clean_steam_links(summary))
+            if fields:
+                _, short, full = fields
+                # Never truncate an existing long description just to fix a link.
+                if cleaned != old and full == cleaned:
+                    changes["description"] = full
+                if repair_short and short and short != summary:
+                    changes["short_description"] = short
+    if manifest and not card.get("git_url") and (repository := manifest_repository(manifest)):
+        changes["git_url"] = repository
     return changes
 
 
@@ -122,23 +123,23 @@ class Importer:
                 self.targets[entry.item] = entry.mod
             if self.source == "steam":
                 data = manifest_for(self.metadata.game, entry, self.root)
-                if data and data.package:
-                    self.metadata._update_package(entry.item, data.package, data.aliases)
+                self.metadata._update_package(entry.item, data.package if data else "", data.aliases if data else ())
 
     def update_text(self, entry, card, data):
         changes = card_changes(self.api, card, self.source, data)
-        if self.source == "factorio" and "@@MDPLACEHOLDER_" in (card.get("description") or ""):
-            if not re.fullmatch(r"[a-zA-Z0-9_ -]+", entry.item):
+        if self.source == "factorio" and damaged_description(card.get("description") or ""):
+            if not re.fullmatch(r"[\w -]{1,128}", entry.item, re.ASCII):
                 return "bad_source_id"
             time.sleep(0.5)
             page = self.loader.load_batch([entry.item]).get(entry.item)
-            if not page or not page.description or page.description in (page.summary, page.title):
+            if not page:
                 return "no_page"
-            rendered = markdown_to_bbcode(page.description, base="https://mods.factorio.com/")
-            _, _, text = self.api.limit_mod_fields(card["name"], "", rendered)
-            if not text or damaged_description(text):
+            if not page.description:
+                return "no_description"
+            fields = mod_text(self.api, self.source, card["name"], page.description, page.summary)
+            if not fields or not fields[2]:
                 return "unresolved_text"
-            changes["description"] = text
+            changes["description"] = fields[2]
         if changes:
             self.api.request("patch", f"/mods/{entry.mod}", json=changes).raise_for_status()
             self.counters["text_or_url"] += 1
@@ -154,15 +155,9 @@ class Importer:
             self.counters["named"] += 1
         groups = build_tags(self.metadata.game, data, [tag["name"] for tag in card.get("tags", [])])
         if groups:
-            ids, complete = self.tags._resolve_grouped_tag_ids(groups)
-            if not complete:
-                self.counters["tag_unresolved"] += 1
-            added = sorted(set(ids) - set(build["tag_ids"]))
-            if added and len(added) + len(build["tag_ids"]) <= 90:
-                self.api.request("patch", f"/mods/{entry.mod}/builds/{entry.build}", json={
-                    "revision": build["edit_revision"], "tag_ids": {"add": added},
-                }).raise_for_status()
-                self.counters["tagged"] += 1
+            changed, complete = self.tags.sync_build_tags(entry.mod, groups, build=build)
+            self.counters["tag_unresolved"] += int(not complete)
+            self.counters["tagged"] += int(changed)
         if data and self.metadata.game == "stormworks":
             # Stormworks has no module ID index or second pass for relations.
             self.metadata.remember_build(entry.item, data, entry.build, build.get("file_replaced_at"))
@@ -178,16 +173,11 @@ class Importer:
         build = card["builds"][0]
         self.metadata.remember_build(entry.item, data, entry.build, build.get("file_replaced_at"))
         deps, conflicts = {}, set()
-        if not self.metadata._merge(entry.item, data.requirements, deps, conflicts):
+        if not self.metadata.merge_requirements(entry.item, data.requirements, deps, conflicts):
             self.counters["incomplete"] += 1
-        required = {r["target_mod_id"] for r in build["relations"] if r.get("kind") == "required"}
         desired = {self.targets[t]: d.rule for t, d in deps.items() if t in self.targets}
-        bad = {self.targets[t]: "conflict" for t in conflicts - deps.keys() if t in self.targets}
+        bad = {self.targets[t]: "conflict" for t in conflicts if t in self.targets}
         self.counters["unresolved"] += len((deps.keys() | conflicts) - self.targets.keys())
-        # Keep existing author rules and page requirements when the archive is incomplete.
-        known_bad = {r["target_mod_id"] for r in build["relations"] if r.get("kind") in {"conflict", "unstable"}}
-        desired = {t: d for t, d in desired.items() if t not in known_bad}
-        bad = {t: d for t, d in bad.items() if t not in required}
         changes = self.api.relation_changes(entry.mod, build, desired, conflicts=False, prune=False)
         changes.extend(self.api.relation_changes(entry.mod, build, bad, conflicts=True, prune=False))
         if changes:
@@ -209,7 +199,7 @@ class Importer:
             for i in range(0, len(pending), 25):
                 batch = pending[i:i+25]
                 fields = ["builds", "authors", "dates"]
-                if stage == "cards" and self.game in (1, 5):
+                if stage == "cards" and self.source == "steam":
                     fields.append("tags")
                 if stage in ("text", "cards"):
                     fields.extend(["short_description", "description"])
@@ -241,13 +231,26 @@ class Importer:
                 time.sleep(0.35)
 
 
+def selected_entries(entries: list[Entry], path: Path) -> list[Entry]:
+    """Keep the full index for lookup, but restrict writes to the requested builds."""
+    identifiers = {line.strip() for line in path.read_text(encoding="utf-8-sig").splitlines() if line.strip()}
+    if not identifiers or any(not re.fullmatch(r"[1-9][0-9]{0,18}", bid) for bid in identifiers):
+        raise ValueError("Expected one positive build ID per line")
+    selected = [entry for entry in entries if str(entry.build) in identifiers]
+    if len(selected) != len(identifiers) or len({entry.build for entry in selected}) != len(identifiers):
+        raise ValueError("Missing or repeated build in the game queue")
+    return selected
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("stage", choices=("cards", "rules", "text"))
     parser.add_argument("--game", type=int, required=True, choices=(*STEAM_APPS, 10))
     parser.add_argument("--root", type=Path, required=True)
     parser.add_argument("--mirror-root", type=Path, help="Seed the paused mirror's cache during rules import")
-    parser.add_argument("--pilot", action="store_true")
+    selection = parser.add_mutually_exclusive_group()
+    selection.add_argument("--pilot", action="store_true")
+    selection.add_argument("--build-ids", type=Path, help="Restrict writes to these builds, one ID per line")
     args = parser.parse_args()
     root = args.root
     entries = []
@@ -267,6 +270,8 @@ def main():
             raise RuntimeError("Wait for the complete package index")
         importer.index(entries)
         api._version_boundary = lru_cache(maxsize=16384)(api._version_boundary)
+    if args.build_ids:
+        entries = selected_entries(entries, args.build_ids)
     if args.pilot:
         pilot = {99, 316, 1711, 2227, 3216, 107412, 107593}
         pilot.update({73785, 69102, 90175, 75738, 69862, 2345, 2352, 2354, 2404, 2424})

@@ -22,6 +22,12 @@ class SourceDependency:
     def __str__(self) -> str:
         return self.source_id
 
+    @property
+    def recommendation_only(self) -> bool:
+        # A scenario merely lists active packages. Other optional dependencies
+        # can still carry an explicit version constraint or load order.
+        return bool(self.optional and self.rule and not self.rule.order and not self.rule.version)
+
 
 @dataclass(frozen=True)
 class SourceTagGroup:
@@ -114,6 +120,7 @@ class ModPayload:
     manifest: Manifest | None = None
     build_tags: list[SourceTagGroup] = field(default_factory=list)
     conflicts: list[str] | None = None
+    page_deps: tuple[SourceDependency, ...] | None = None
 
 
 @dataclass(frozen=True)

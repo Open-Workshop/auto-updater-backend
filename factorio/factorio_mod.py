@@ -353,10 +353,12 @@ class FactorioMod:
         title = _clean_text(payload.get("title"))
         summary = _clean_markdown_text(payload.get("summary"))
         description = _clean_markdown_text(payload.get("description"))
-        if not description:
-            description = summary or title
-        if not summary:
-            summary = description or title
+        # Keep the original fields distinct. A missing summary says nothing about
+        # the availability of the full Markdown description.
+        if description == ".":
+            description = ""
+        if summary == ".":
+            summary = ""
         # A portal homepage is often a wiki or Discord invite. OW labels this field "Git".
         git_url = _clean_text(payload.get("source_url"))
         if not git_url:

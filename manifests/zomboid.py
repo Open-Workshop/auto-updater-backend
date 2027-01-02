@@ -36,6 +36,11 @@ def _fields(raw: bytes) -> dict:
         else:
             text = field_text(value)
             if key in data and data[key] != text:
+                # Only the major build is represented. 42.0 and 42.12 agree on it.
+                if key in {"versionMin", "versionMax"} and _major(text) is not None and (
+                    _major(text) == _major(data[key])
+                ):
+                    continue
                 raise ValueError("Conflicting mod.info values")
             data[key] = text
     if not data.get("id"):
@@ -120,14 +125,21 @@ def parse(files: dict[str, bytes]) -> Manifest:
     # individual game branches' requirements on every installation.
     maps = [_rules(data, packages) for data in variants]
     complete = all(ok for _, ok in maps)
+    # Intersect first. Traversing the union for every module would be quadratic
+    # on large collections with unrelated dependency lists.
+    common = set(maps[0][0])
+    for row, _ in maps[1:]:
+        if row.keys() != common:
+            complete = False
+            common.intersection_update(row)
     rules = []
-    for target in sorted(set().union(*(row.keys() for row, _ in maps))):
-        values = {row.get(target) for row, _ in maps}
+    for target in sorted(common):
+        values = {row[target] for row, _ in maps}
         if len(values) == 1:
             rules.append(values.pop())
         else:
             complete = False
-            if all(rule and rule.kind == "required" for rule in values):
+            if all(rule.kind == "required" for rule in values):
                 rules.append(Requirement(target, "required"))
     primary = variants[0]["id"]
     return Manifest(

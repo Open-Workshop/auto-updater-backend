@@ -7,7 +7,7 @@ import logging
 import re
 import threading
 from collections import defaultdict
-from dataclasses import asdict, replace
+from dataclasses import asdict, dataclass, replace
 from hashlib import sha256
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
@@ -49,6 +49,25 @@ STEAM_GAMES = {294100: "rimworld", 108600: "zomboid", 573090: "stormworks"}
 INDEXED_GAMES = {"rimworld", "zomboid"}
 
 
+class ManifestMismatch(RuntimeError):
+    """The file belongs to a different mod or release."""
+
+
+def build_manifest(game: str, path: Path, item: str, *, release: str = "") -> Manifest | None:
+    data = read_archive(game, path)
+    if data and game == "factorio" and (
+        data.package != item or (release and data.version and data.version != release)
+    ):
+        raise ManifestMismatch(f"Factorio archive identity mismatch for {item} {release}")
+    return data
+
+
+def manifest_repository(data: Manifest) -> str:
+    return data.homepage if re.fullmatch(
+        r"https://(?:github\.com|gitlab\.com|codeberg\.org)/[\w.-]+/[\w./-]+", data.homepage
+    ) else ""
+
+
 def build_tags(game: str, manifest: Manifest | None, page_tags: list[str]) -> list[SourceTagGroup]:
     versions = list(manifest.game_versions) if manifest else []
     if not versions:
@@ -65,6 +84,15 @@ def build_tags(game: str, manifest: Manifest | None, page_tags: list[str]) -> li
     return groups
 
 
+@dataclass(frozen=True)
+class PendingRules:
+    item: str
+    requirements: tuple[Requirement, ...]
+    page_deps: tuple[SourceDependency, ...]
+    page_conflicts: tuple[str, ...]
+    complete: bool
+
+
 class GameMetadata:
     def __init__(self, source: str, app_id: int, game_id: int, root: Path):
         self.game = STEAM_GAMES.get(app_id, "") if source == "steam" else ""
@@ -77,7 +105,7 @@ class GameMetadata:
         self._packages: dict[str, set[str]] = defaultdict(set)
         self._index: dict[str, tuple[str, ...]] = {}
         self._lock = threading.Lock()
-        self._deferred: dict[int, tuple[str, tuple[Requirement, ...], list[SourceDependency], set[str]]] = {}
+        self._deferred: dict[int, PendingRules] = {}
 
     def preload(self, api):
         if self.game in INDEXED_GAMES:
@@ -163,6 +191,11 @@ class GameMetadata:
         explicit = workshop_id(rule.url)
         with self._lock:
             if explicit:
+                # Legacy scenario files name the Workshop item instead of a package.
+                # Modern files provide both IDs, so require them to agree.
+                if rule.kind == "optional":
+                    packages = self._index.get(explicit, ())
+                    return explicit if packages and (rule.package == explicit or rule.package in packages) else ""
                 return explicit if rule.package in self._index.get(explicit, (rule.package,)) else ""
             candidates = self._packages.get(rule.package)
             return next(iter(candidates)) if candidates and len(candidates) == 1 else ""
@@ -190,15 +223,13 @@ class GameMetadata:
         stored = bool(use_cache and not path and (payload.ow_mod or {}).get("build_id"))
         manifest = None
         if path:
-            manifest = read_archive(self.game, path)
+            manifest = build_manifest(self.game, path, mod.item_id, release=getattr(mod, "version", ""))
         elif stored:
             manifest = self._current_manifest(str(mod.item_id), payload.ow_mod)
         if self.game == "factorio":
             if manifest:
-                if (manifest.package and manifest.package != mod.item_id) or (
-                    path and manifest.version and manifest.version != mod.version
-                ):
-                    raise RuntimeError(f"Factorio archive identity mismatch for {mod.item_id} {mod.version}")
+                if manifest.package != mod.item_id:
+                    raise ManifestMismatch(f"Factorio cache identity mismatch for {mod.item_id}")
                 if page and manifest.version == mod.version:
                     if not manifest.complete:
                         combined = {r.package: r for r in (*page.requirements, *manifest.requirements)}
@@ -208,7 +239,8 @@ class GameMetadata:
                 manifest = page
         payload.manifest = manifest
         # Rebuild from the page when a real archive supersedes cached metadata.
-        deps = {d.source_id: d for d in payload.deps if not d.rule}
+        original = payload.page_deps if payload.page_deps is not None else payload.deps
+        deps = {d.source_id: d for d in original if not d.rule}
         payload.deps_ok = getattr(mod, "page_ok", payload.deps_ok)
         payload.build_tags = build_tags(self.game, manifest, payload.tags)
         conflicts = set(getattr(mod, "conflicts", []))
@@ -221,20 +253,21 @@ class GameMetadata:
             for app in getattr(mod, "dlc_app_ids", ()):
                 if key := RIMWORLD_DLC.get(app):
                     deps[key] = SourceDependency(key)
-        if self.game in INDEXED_GAMES and not manifest:
-            payload.deps_ok = False
+        if self.game in INDEXED_GAMES:
+            payload.page_deps = tuple(deps.values())
+            if not manifest:
+                payload.deps_ok = False
         if manifest:
             payload.deps_ok &= manifest.complete
             if self.game == "factorio":
                 deps.clear()
                 conflicts.clear()
-            if not self._merge(str(mod.item_id), manifest.requirements, deps, conflicts):
+            if not self.merge_requirements(str(mod.item_id), manifest.requirements, deps, conflicts):
                 payload.deps_ok = False
-            conflicts.difference_update(deps)
         payload.deps = list(deps.values())
         payload.conflicts = sorted(conflicts - {str(mod.item_id)})
 
-    def _merge(self, item, rules, deps, conflicts) -> bool:
+    def merge_requirements(self, item, rules, deps, conflicts) -> bool:
         complete = True
         for rule in rules:
             target = self._target(rule)
@@ -252,30 +285,29 @@ class GameMetadata:
                 # The game installs these packages, so there is no OW build boundary.
                 rule = replace(rule, operator="", version="")
             deps[target] = SourceDependency(target, rule.kind == "optional", rule)
+        conflicts.difference_update(deps)
+        conflicts.discard(item)
         return complete
 
-    def defer(self, mod_id: int, payload: ModPayload) -> None:
-        if (
-            self.game in INDEXED_GAMES
-            and payload.manifest
-            and not payload.deps_ok
-            and any(not self._target(rule) for rule in payload.manifest.requirements)
+    def defer(self, mod_id: int, payload: ModPayload) -> bool:
+        # A unique match can become ambiguous when a later file declares the same ID.
+        data = payload.manifest
+        if self.game not in INDEXED_GAMES or not data or not any(
+            rule.package not in self.builtins for rule in data.requirements
         ):
-            with self._lock:
-                self._deferred[mod_id] = (
-                    str(payload.mod.item_id),
-                    payload.manifest.requirements,
-                    payload.deps,
-                    set(payload.conflicts or ()),
-                )
+            return False
+        with self._lock:
+            self._deferred[mod_id] = PendingRules(
+                str(payload.mod.item_id), data.requirements, payload.page_deps or (),
+                tuple(getattr(payload.mod, "conflicts", ())), payload.mod.page_ok and data.complete,
+            )
+        return True
 
     def resolved_after_scan(self):
-        # Called after all workers join. A package from another archive may now be known.
+        # Resolve again from the page, without tentative matches from earlier in the scan.
         while self._deferred:
-            mod_id, (item, rules, original, conflicts) = self._deferred.popitem()
-            deps = {d.source_id: d for d in original}
-            before = (dict(deps), set(conflicts))
-            self._merge(item, rules, deps, conflicts)
-            conflicts.difference_update(deps)
-            if before != (deps, conflicts):
-                yield mod_id, list(deps.values()), sorted(conflicts)
+            mod_id, pending = self._deferred.popitem()
+            deps = {d.source_id: d for d in pending.page_deps}
+            conflicts = set(pending.page_conflicts)
+            resolved = self.merge_requirements(pending.item, pending.requirements, deps, conflicts)
+            yield mod_id, pending.item, list(deps.values()), sorted(conflicts), resolved and pending.complete

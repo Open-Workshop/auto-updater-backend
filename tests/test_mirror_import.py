@@ -6,17 +6,21 @@ import sys
 import tarfile
 import tempfile
 import unittest
+from collections import Counter
+from dataclasses import replace
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 from zipfile import ZipFile
+
+import requests
 
 from factorio.factorio_mod import FactorioMod
 from manifests import Manifest, Requirement, read_archive
 from sync.game_metadata import GameMetadata, build_tags
 from ow.ow_api import OWClient
 from steam.steam_mod import SteamMod
-from sync.backfill import Entry, clean_steam_links, manifest_for
-from sync.state import SyncOptions
+from sync.backfill import Entry, Importer, clean_steam_links, manifest_for
+from sync.state import SourceDependency, SyncOptions
 from sync.syncer import ModSyncer
 
 
@@ -141,6 +145,81 @@ class MirrorImportTests(unittest.TestCase):
         self.assertEqual(data["short_description"], "A ship")
         self.assertEqual(self.send(mirror, mod), data)
 
+    @patch("sync.backfill.time.sleep")
+    def test_same_portal_text_in_repair_and_regular_updates(self, _sleep):
+        importer = object.__new__(Importer)
+        importer.source, importer.api, importer.loader = "factorio", self.api, Mock()
+        importer.counters = Counter()
+        entry = Entry(99, 42, 0, "ships_of_fools", 1, 1)
+        card = {"name": "Mod", "description": "@@MDPLACEHOLDER_1@@"}
+        badge = "[![logo](https://img.example/b)](https://example.org)"
+        for description, summary, state in (
+            (badge, "", "reviewed"), (badge, badge, "reviewed"),
+            (".", ".", "no_description"), ("", "Summary only", "no_description"),
+        ):
+            with self.subTest(description=description, summary=summary):
+                mod = FactorioMod.from_api_json(entry.item, {
+                    "title": "Mod", "description": description, "summary": summary,
+                })
+                importer.loader.load_batch.return_value = {entry.item: mod}
+                update = self.send(self.syncer(mod), mod)
+                self.assertEqual(importer.update_text(entry, card, None), state)
+                if state == "reviewed":
+                    self.assertIn("[img]", update["description"])
+                    self.api.request.assert_called_once_with(
+                        "patch", "/mods/99", json={"description": update["description"]},
+                    )
+                else:
+                    self.api.request.assert_not_called()
+                    self.assertNotIn("description", update)
+                    if summary == ".":
+                        self.assertNotIn("short_description", update)
+                self.api.request.reset_mock()
+        importer.loader.load_batch.return_value = {}
+        self.assertEqual(importer.update_text(entry, card, None), "no_page")
+        self.api.request.assert_not_called()
+
+    @patch("sync.backfill.time.sleep")
+    def test_rimworld_scenario_uses_steam_versions_in_both_paths(self, _sleep):
+        mod = SteamMod("45", title="Scenario", tags=["Scenario", "1.5", "1.6"])
+        mirror = self.syncer(mod)
+        live = mirror._build_payload(mod, mod.item_id)
+        self.assertEqual(live.build_tags[0].tags, ["1.5", "1.6"])
+        entry = Entry(99, 42, 0, mod.item_id, 1, 1)
+        build = dict(id=42, version_id=1, status="published", published_at="1970-01-01T00:00:01")
+        card = dict(id=99, game_id=2, source="steam", source_id="45", condition="published", public=0,
+                    authors={"2": {"owner": True}}, tags=[{"name": tag} for tag in mod.tags], builds=[build])
+        self.api.request.return_value.json.return_value = {"items": [card]}
+        importer = object.__new__(Importer)
+        importer.source, importer.game, importer.api = "steam", 2, self.api
+        importer.root, importer.metadata, importer.tags = self.root, mirror.metadata, Mock()
+        importer.tags.sync_build_tags.return_value = (True, True)
+        importer.counters = Counter()
+        importer.run([entry], "cards", self.root / "cards.tsv")
+        self.assertIn("tags", self.api.request.call_args.kwargs["params"]["include"])
+        importer.tags.sync_build_tags.assert_called_once_with(99, live.build_tags, build=build)
+
+    def test_tag_revision_conflict_retries_only_the_same_archive(self):
+        build = dict(id=42, version_id=1, published_at="2026-03-01", file_replaced_at=None,
+                     tag_ids=[2], edit_revision=5)
+        stale = Mock(status_code=409)
+        stale.json.return_value = {"code": "STALE_EDIT"}
+        stale.raise_for_status.side_effect = requests.HTTPError(response=stale)
+        latest = dict(build, edit_revision=6, tag_ids=[2, 4])
+        self.api._mirror_build = Mock(return_value=latest)
+        self.api.request.side_effect = [stale, Mock(status_code=200)]
+        self.assertTrue(self.api.sync_build_tags(99, [3], {2}, build=build))
+        self.assertEqual(self.api.request.call_args.kwargs["json"],
+                         {"revision": 6, "tag_ids": {"add": [3], "remove": [2]}})
+        self.api.request.side_effect = [stale]
+        self.api._mirror_build.return_value = dict(latest, tag_ids=[3, 4])
+        self.assertFalse(self.api.sync_build_tags(99, [3], {2}, build=build))
+        for changed in (dict(latest, file_replaced_at="2026-03-02"), dict(latest, id=43)):
+            self.api.request.side_effect = [stale]
+            self.api._mirror_build.return_value = changed
+            with self.assertRaises(requests.HTTPError):
+                self.api.sync_build_tags(99, [3], {2}, build=build)
+
     def test_regression_does_not_replace_a_good_description(self):
         for mod in (self.portal("@@MDPLACEHOLDER_1@@"), self.steam("[url=https%3A%2F%2Ftest]test[/url]")):
             self.assertIsNone(self.syncer(mod)._build_payload(mod, mod.item_id))
@@ -209,6 +288,48 @@ class MirrorImportTests(unittest.TestCase):
                 archive.writestr(name, value)
         return read_archive(game, path)
 
+    def test_same_archive_and_tags_for_every_supported_game(self):
+        for game, app, game_id, filename, content in (
+            ("rimworld", 294100, 2, "About/About.xml",
+             "<ModMetaData><packageId>core.mod</packageId></ModMetaData>"),
+            ("rimworld", 294100, 2, "My Test.rsc",
+             "<savedscenario><meta><gameVersion>1.5.33</gameVersion>"
+             "<modIds><li>ludeon.rimworld</li><li>core.mod</li></modIds></meta></savedscenario>"),
+            ("zomboid", 108600, 5, "mods/Test/42/mod.info", "id=Test\nrequire=Music"),
+            ("stormworks", 573090, 1, "vehicle.xml", "<vehicle/>"),
+            ("factorio", 0, 10, "ships_of_fools_0.17.0/info.json", json.dumps({
+                "name": "ships_of_fools", "version": "0.17.0", "factorio_version": "2.0",
+                "dependencies": ["quality"],
+            })),
+        ):
+            with self.subTest(game=game):
+                mod = self.portal("A ship") if not app else self.steam("Text")
+                mod.tags = ["1.6", "v1.13.4", "Build 41"]
+                entry = Entry(99, 42, 0, mod.item_id, 1, 1)
+                path = entry.path(self.root)
+                with ZipFile(path, "w") as archive:
+                    archive.writestr(filename, content)
+                mirror = self.syncer(mod)
+                mirror.metadata = GameMetadata(mirror.source_name, app, game_id, self.root)
+                payload = mirror._build_payload(mod, entry.item)
+                mirror._apply_manifest(payload, path)
+                exported = manifest_for(game, entry, self.root)
+                self.assertIsNotNone(exported)
+                self.assertEqual(payload.manifest, exported)
+                self.assertEqual(payload.build_tags, build_tags(game, exported, mod.tags))
+
+    def test_mismatched_factorio_archive_is_never_used(self):
+        mod = self.portal("A ship")
+        mirror = self.syncer(mod)
+        entry = Entry(99, 42, 0, mod.item_id, 1, 1)
+        path = entry.path(self.root)
+        for name in ("", "another-package"):
+            with ZipFile(path, "w") as archive:
+                archive.writestr("info.json", json.dumps({"name": name, "version": "0.17.0"}))
+            self.assertIsNone(manifest_for("factorio", entry, self.root))
+            with self.assertRaisesRegex(RuntimeError, "identity mismatch"):
+                mirror._apply_manifest(mirror._build_payload(mod, entry.item), path)
+
     def test_zomboid_branches_do_not_turn_game_version_into_release(self):
         # Same module in multiple branches, with independent game constraints.
         base = "id=Combat\nversion=42\nincompatible=\\Other\nrequire=\\Core\n"
@@ -247,6 +368,39 @@ class MirrorImportTests(unittest.TestCase):
         self.assertEqual(game._target(rule), "102")
         self.assertEqual(game._target(Requirement("Legacy", "optional")), "")
 
+    def test_zomboid_late_duplicate_never_writes_a_tentative_match(self):
+        for explicit, duplicate, replaced in ((False, True, False), (True, True, False),
+                                             (False, False, False), (False, False, True)):
+            with self.subTest(explicit=explicit, duplicate=duplicate, replaced=replaced):
+                page = [SourceDependency("101")] if explicit else []
+                mod = SteamMod("45", title="Music", page_ok=True, dependency_items=page)
+                mirror = self.syncer(mod)
+                mirror.metadata = GameMetadata("steam", 108600, 5, self.root)
+                mirror.options = replace(mirror.options, sync_dependencies=True)
+                mirror._sync_rules = Mock()
+                game = mirror.metadata
+                game.remember_build("101", Manifest(package="truemusic"), 35, None)
+                game.remember_build("45", Manifest(package="addon", requirements=(
+                    Requirement("truemusic", "required"),
+                )), 42, None)
+                payload = mirror._build_payload(mod, "45")
+                self.assertEqual(payload.deps[0].source_id, "101")
+                mirror._sync_related(99, payload)
+                mirror._sync_rules.assert_not_called()
+                if duplicate:
+                    game.remember_build("102", Manifest(package="other", aliases=("truemusic",)), 36, None)
+                row = dict(mirror.mod_index.get("45"), authors={"2": {"owner": True}})
+                if replaced:
+                    row["file_replaced_at"] = "2026-03-02"
+                self.api.get_mods_by_source_ids = Mock(return_value=[row])
+                mirror._sync_deferred_rules()
+                if replaced:
+                    mirror._sync_rules.assert_not_called()
+                else:
+                    mirror._sync_rules.assert_called_once_with(
+                        99, page if duplicate else payload.deps, [], complete=not duplicate,
+                    )
+
     def test_zomboid_order_and_inconsistent_release(self):
         rules = "id=A\nrequire=Lib,\\A\nloadModAfter=Lib\nloadModBefore=Extra\n"
         m = self.read_game("zomboid", {
@@ -275,6 +429,58 @@ class MirrorImportTests(unittest.TestCase):
         self.api._mirror_build = Mock(return_value={"id": 20, "tag_ids": [32, 621]})
         self.api.sync_build_tags(5, [32, 621], {32})
         self.api.request.assert_not_called()
+
+    def test_zomboid_large_archives_keep_per_file_and_total_limits(self):
+        files = {f"mods/{i}/mod.info": f"id=Pack{i}\nrequire=Shared,Extra{i}" for i in range(1024)}
+        data = self.read_game("zomboid", files)
+        self.assertEqual(len(data.aliases), 1023)
+        self.assertFalse(data.complete)
+        self.assertEqual(data.requirements, (Requirement("Shared", "required"),))
+        files["mods/one_more/mod.info"] = "id=Other"
+        self.assertIsNone(self.read_game("zomboid", files))
+        too_big = {f"mods/{i}/mod.info": f"id=M{i}\n" + " " * 60000 for i in range(9)}
+        self.assertIsNone(self.read_game("zomboid", too_big))
+
+    def test_zomboid_duplicate_bounds_only_agree_within_the_same_major(self):
+        path = "mods/SapphCookingB42/42/mod.info"
+        for key in ("versionMin", "versionMax"):
+            for left, right in (("42.0", "42.12"), ("42.12", "42.0")):
+                raw = f"id=SapphCooking_B42\n{key}={left}\n{key}={right}"
+                data = self.read_game("zomboid", {path: raw})
+                self.assertEqual(data.game_versions, ("Build 42",))
+                self.assertFalse(data.version)
+            for other in ("41.2", "invalid"):
+                raw = f"id=Test\n{key}=42.0\n{key}={other}"
+                self.assertIsNone(self.read_game("zomboid", {path: raw}))
+        for key in ("id", "modversion"):
+            raw = f"id=Test\n{key}=42.0\n{key}=42.12"
+            self.assertIsNone(self.read_game("zomboid", {path: raw}))
+
+    def test_scenario_recommendation_is_idempotent_and_does_not_trigger_a_crawl(self):
+        mod = SteamMod("45", title="Scenario", page_ok=True)
+        mirror = self.syncer(mod)
+        mirror.dependency_manager.enabled = mirror.dependency_manager.scrape_required_items = True
+        mirror.metadata.remember_build("101", Manifest(package="lib"), 7, None)
+        data = self.read_game("rimworld", {"demo.rsc":
+            "<savedscenario><meta><modIds><li>lib</li></modIds></meta></savedscenario>"})
+        mirror.metadata.remember_build("45", data, 42, None)
+        payload = mirror._build_payload(mod, mod.item_id)
+        self.assertEqual(payload.deps, [SourceDependency("101", True, Requirement("lib", "optional"))])
+        self.api.sync_build_relations = Mock()
+        mirror.dependency_manager.sync_dependencies(99, payload.deps, payload.deps_ok)
+        self.assertFalse(mirror.queue.queued_ids)
+        self.assertFalse(mirror.dependency_manager.pending_dependency_links)
+        ordered = SourceDependency("102", True, Requirement("addon", "optional", order="before",
+                                                            strength="recommended"))
+        mirror.dependency_manager.sync_dependencies(99, [ordered], True)
+        self.assertEqual(mirror.queue.queued_ids, {"102"})
+        build = {"relations": []}
+        wanted = {7: payload.deps[0].rule}
+        self.assertEqual(self.api.relation_changes(99, build, wanted, conflicts=False, prune=False),
+                         [("add", {"target_mod_id": 7, "kind": "optional"})])
+        for kind in ("required", "optional", "conflict", "unstable"):
+            build["relations"] = [{"id": 8, "kind": kind, "target_mod_id": 7}]
+            self.assertEqual(self.api.relation_changes(99, build, wanted, conflicts=False, prune=False), [])
 
     def test_multi_manifest_limits(self):
         for game, files in [

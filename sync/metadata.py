@@ -9,6 +9,7 @@ import aiohttp
 
 from core.log_tags import tagged_logger
 from core.telemetry import start_span
+from ow.bbcode import bbcode_to_text, damaged_description, markdown_to_bbcode
 from ow.ow_api import ApiClient
 from steam.steam_api import steam_get_app_details
 from steam.steam_mod import SteamMod
@@ -22,6 +23,23 @@ PARSER_LOG = tagged_logger("parser")
 RECENT_OW_EDIT_SECONDS = 7 * 24 * 60 * 60
 DEPOTDOWNLOADER_MAX_DOWNLOAD_ATTEMPTS = 3
 DEPOTDOWNLOADER_RETRY_BACKOFF_SECONDS = 5.0
+
+
+def mod_text(
+    api: ApiClient, source: str, title: str, description: str, summary: str = "",
+) -> tuple[str, str, str] | None:
+    """Render the same source fields for live imports and verified card repairs."""
+    def render(text: str) -> str:
+        if source == "factorio":
+            return markdown_to_bbcode(text, base="https://mods.factorio.com/")
+        return text or ""
+
+    full = render(description)
+    short = render(summary) if summary and summary != description else full
+    if damaged_description(full) or damaged_description(short):
+        return None
+    fallback = title if full or source != "factorio" else ""
+    return api.limit_mod_fields(title, bbcode_to_text(short) or fallback, full)
 
 
 def recent_edit_window_label(seconds: int = RECENT_OW_EDIT_SECONDS) -> str:

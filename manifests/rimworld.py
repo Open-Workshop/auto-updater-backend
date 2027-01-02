@@ -1,4 +1,4 @@
-"""RimWorld About/About.xml. Package identifiers are case insensitive."""
+"""RimWorld About/About.xml and standalone .rsc scenarios."""
 
 import re
 from dataclasses import replace
@@ -6,6 +6,43 @@ from dataclasses import replace
 from defusedxml.ElementTree import fromstring
 
 from .model import Manifest, Requirement, field_text
+
+
+def parse_scenario(data: bytes) -> Manifest:
+    """A save records enabled packages, not installation requirements or load order."""
+    root = fromstring(data, forbid_dtd=True)
+    if root.tag != "savedscenario" or len(root.findall("meta")) != 1:
+        raise ValueError("Expected a single savedscenario metadata block")
+    meta = root.find("meta")
+    version = field_text(meta.findtext("gameVersion"))
+    match = re.fullmatch(r"([0-9]{1,4}\.[0-9]{1,4})(?:\.[0-9]+)*(?: rev[0-9]+)?", version)
+    packages = meta.findall("modIds/li")
+    steam_ids = meta.findall("modSteamIds/li")
+    if len(packages) > 4096 or len(meta.findall("modIds")) > 1:
+        raise ValueError("Ambiguous or oversized scenario package list")
+    paired = len(packages) == len(steam_ids) and len(meta.findall("modSteamIds")) == 1
+    # Older saves used Workshop IDs directly in modIds alongside the literal Core.
+    legacy = meta.find("modSteamIds") is None and any(
+        field_text(node.text).casefold() == "core" for node in packages
+    )
+    hints = {}
+    for index, node in enumerate(packages):
+        package = field_text(node.text).casefold()
+        if not package or package in {"core", "ludeon.rimworld"}:
+            continue
+        sid = field_text(steam_ids[index].text) if paired else ""
+        if legacy:
+            sid = package
+        hint = f"steam://url/CommunityFilePage/{sid}" if re.fullmatch(r"[1-9][0-9]{0,19}", sid) else ""
+        # A conflicting pair of hints cannot disambiguate a package.
+        hints[package] = hint if hints.get(package, hint) == hint else ""
+    if not hints and not match and not packages:
+        raise ValueError("Missing scenario metadata")
+    return Manifest(
+        game_versions=(match[1],) if match else (),
+        requirements=tuple(Requirement(key, "optional", url=url) for key, url in hints.items()),
+        complete=False,
+    )
 
 
 def parse(data: bytes) -> Manifest:

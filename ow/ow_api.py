@@ -1033,11 +1033,14 @@ class OWClient:
         def send(mod_name: str) -> requests.Response:
             data = {
                 "name": mod_name,
-                "short_description": short_desc,
-                "description": desc,
                 "game_id": game_id,
                 "public": public_mode,
             }
+            # The portal can withdraw either description independently of a release.
+            if short_desc or source != "factorio":
+                data["short_description"] = short_desc
+            if desc or source != "factorio":
+                data["description"] = desc
             if set_source:
                 data["source"] = source
                 data["source_id"] = source_id
@@ -1255,22 +1258,44 @@ class OWClient:
         if build is None:
             self.request("post", f"/mods/{mod_id}/builds/{build_id}/publish", json={}).raise_for_status()
 
-    def sync_build_tags(self, mod_id: int, tags: list[int], managed: set[int]) -> None:
-        build = self._mirror_build(mod_id)
+    def sync_build_tags(
+        self, mod_id: int, tags: list[int], managed: set[int], *, build: dict | None = None,
+    ) -> bool:
+        if build is None:
+            build = self._mirror_build(mod_id)
         if not build:
-            return
-        current = set(build["tag_ids"])
-        add = set(tags) - current
-        remove = (current & managed) - set(tags)
-        if not (add or remove):
-            return
-        if len(current | add) - len(remove) > 90:
-            logging.warning("Build tag limit exceeded for %s", mod_id)
-            return
-        self.request("patch", f"/mods/{mod_id}/builds/{build['id']}", json={
-            "revision": build["edit_revision"],
-            "tag_ids": {"add": sorted(add), "remove": sorted(remove)},
-        }).raise_for_status()
+            return False
+        desired = set(tags)
+        for attempt in range(2):
+            current = set(build["tag_ids"])
+            add = desired - current
+            remove = (current & managed) - desired
+            if not (add or remove):
+                return False
+            if len(current | add) - len(remove) > 90:
+                logging.warning("Build tag limit exceeded for %s", mod_id)
+                return False
+            response = self.request("patch", f"/mods/{mod_id}/builds/{build['id']}", json={
+                "revision": build["edit_revision"],
+                "tag_ids": {"add": sorted(add), "remove": sorted(remove)},
+            })
+            if attempt == 0 and response.status_code == 409:
+                try:
+                    error = response.json()
+                except ValueError:
+                    error = None
+                if not isinstance(error, dict) or error.get("code") != "STALE_EDIT":
+                    response.raise_for_status()
+                # The first PATCH may have committed even if its response was lost.
+                # Recalculate only for the same published file, retaining concurrent edits.
+                latest = self._mirror_build(mod_id)
+                if latest and all(latest.get(k) == build.get(k) for k in (
+                    "id", "version_id", "published_at", "file_replaced_at",
+                )):
+                    build = latest
+                    continue
+            response.raise_for_status()
+            return True
 
     def _version_boundary(self, mod_id: int, name: str) -> int | None:
         params = {"limit": 50, "relation_limit": 1}
@@ -1309,6 +1334,8 @@ class OWClient:
     def sync_build_relations(
         self, mod_id: int, desired: dict[int, str | Requirement], *, conflicts: bool, prune: bool,
     ) -> None:
+        if not desired and not prune:
+            return
         build = self._mirror_build(mod_id)
         if build is None:
             raise RuntimeError(f"No published build for mod {mod_id}")
@@ -1320,6 +1347,12 @@ class OWClient:
     ) -> list[tuple[str, Any]]:
         kinds = {"conflict", "unstable"} if conflicts else {"required", "optional"}
         pending = {key: value for key, value in desired.items() if key != mod_id}
+        if not prune:
+            # Incomplete input cannot contradict an existing requirement or conflict.
+            protected = {"required"} if conflicts else {"conflict", "unstable"}
+            for rule in build["relations"]:
+                if rule.get("kind") in protected:
+                    pending.pop(rule.get("target_mod_id"), None)
         changes = []
         for rule in build["relations"]:
             if rule.get("kind") not in kinds or rule.get("warning"):

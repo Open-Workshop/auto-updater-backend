@@ -182,18 +182,21 @@ class TagManager:
                     ow_mod_id,
                 )
 
-    def sync_build_tags(self, mod_id: int, groups: list[SourceTagGroup]) -> None:
+    def sync_build_tags(
+        self, mod_id: int, groups: list[SourceTagGroup], *, build: dict | None = None,
+    ) -> tuple[bool, bool]:
+        """Return whether tags changed and whether every group could be resolved."""
         if not self.enabled or not groups:
-            return
+            return False, True
         ids, complete = self._resolve_grouped_tag_ids(groups)
         if not ids:
-            return
+            return False, complete
         managed = set()
         if self.prune and complete:
             with self._lock:
                 group_ids = {self._group_name_to_id.get(self._normalize_key(group.name)) for group in groups}
                 managed = {key for key, group in self._tag_id_to_group_id.items() if group and group in group_ids}
-        self.api.sync_build_tags(mod_id, ids, managed)
+        return self.api.sync_build_tags(mod_id, ids, managed, build=build), complete
 
     def _resolve_grouped_tag_ids(self, tag_groups: List[SourceTagGroup]) -> tuple[List[int], bool]:
         desired_tag_ids: List[int] = []
@@ -399,6 +402,9 @@ class DependencyManager:
                 dep_mod = self.lookup_mod(dep_source_id)
                 if dep_mod:
                     desired_dep_ids[int(dep_mod.get("id"))] = dep_item
+                elif dep_item.recommendation_only:
+                    # A hint from an archive cannot start a crawl for another file.
+                    deps_ok = False
                 else:
                     missing_sources.append(dep_source_id)
                     self.enqueue_metadata(dep_source_id)

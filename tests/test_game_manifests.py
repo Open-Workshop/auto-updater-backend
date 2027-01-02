@@ -106,6 +106,71 @@ class ManifestTests(unittest.TestCase):
                 self.assertIsNone(read_archive("rimworld", self.archive(files)))
         self.assertIsNone(read_archive("factorio", self.archive({"info.json": b"[]"})))
 
+    def test_scenario_recommends_installed_mods_but_respects_page_requirements(self):
+        data = b"""<savedscenario><meta><gameVersion>1.6.4566 rev607</gameVersion>
+        <modIds><li>ludeon.rimworld</li><li>Ludeon.RimWorld.Biotech</li><li>LIB.A</li>
+        <li>lib.b</li><li>lib.a</li><li>unavailable</li></modIds>
+        <modSteamIds><li>0</li><li>1826140</li><li>0</li><li>125</li><li>0</li><li>123</li></modSteamIds>
+        </meta></savedscenario>"""
+        game = GameMetadata("steam", 294100, 2, self.root)
+        for item, package in (("123", "lib.a"), ("124", "lib.b"), ("125", "lib.b")):
+            game.remember_build(item, Manifest(package=package), int(item), None)
+        obj = payload(SteamMod("45", page_ok=True, dependency_items=[SourceDependency("123")]))
+        game.enrich(obj, self.archive({"My Scenario.RSC": data}))
+        self.assertEqual(obj.manifest.game_versions, ("1.6",))
+        self.assertFalse(obj.manifest.version or obj.manifest.package or obj.deps_ok)
+        self.assertEqual([r.package for r in obj.manifest.requirements],
+                         ["ludeon.rimworld.biotech", "lib.a", "lib.b", "unavailable"])
+        self.assertTrue(all(r.kind == "optional" and r.order is None for r in obj.manifest.requirements))
+        self.assertEqual({dep.source_id: dep.optional for dep in obj.deps},
+                         {"123": False, "125": True, "ludeon.rimworld.biotech": True})
+        game.remember_build("45", obj.manifest, 300, None)
+        cached = payload(obj.mod)
+        cached.ow_mod = {"build_id": 300}
+        game.enrich(cached)
+        self.assertEqual(cached.deps, obj.deps)
+        self.assertTrue(game.defer(300, cached))
+        self.assertEqual(list(game.resolved_after_scan()), [(300, "45", obj.deps, [], False)])
+
+    def test_legacy_scenario_only_uses_known_workshop_ids_and_never_core(self):
+        data = b"""<savedscenario><meta><gameVersion>1.0.2408 rev123</gameVersion>
+        <modIds><li>Core</li><li>818773962</li><li>123</li><li>456</li></modIds>
+        <modNames><li>Core</li><li>HugsLib</li><li>Unknown</li><li>Self</li></modNames>
+        </meta></savedscenario>"""
+        game = GameMetadata("steam", 294100, 2, self.root)
+        game.remember_build("818773962", Manifest(package="unlimitedhugs.hugslib"), 106, None)
+        game.remember_build("456", Manifest(package="self"), 100, None)
+        obj = payload(SteamMod("456", page_ok=True))
+        game.enrich(obj, self.archive({"legacy.rsc": data}))
+        self.assertEqual(obj.manifest.game_versions, ("1.0",))
+        self.assertEqual([(d.source_id, d.optional) for d in obj.deps], [("818773962", True)])
+
+    def test_scenario_root_priority_safety_and_unpaired_ids(self):
+        data = b"""<savedscenario><meta><modIds><li>lib</li><li>two</li></modIds>
+        <modSteamIds><li>123</li></modSteamIds></meta></savedscenario>"""
+        expected = Manifest(requirements=(Requirement("lib", "optional"), Requirement("two", "optional")),
+                            complete=False)
+        for files, wanted in (
+            ({"./a.rsc": data}, expected),
+            ({"nested/a.rsc": data}, None),
+            ({"a.rsc": data, "b.rsc": data}, None),
+            ({"a.rsc": data, "About/About.xml": RIM}, parse(RIM)),
+            ({"About/About.xml": RIM, "a.rsc": data}, parse(RIM)),
+            ({"a.rsc": data, "About/About.xml": b"broken"}, None),
+            ({"a.rsc": b"<!DOCTYPE savedscenario>" + data}, None),
+            ({"a.rsc": b"<wrong/>"}, None),
+            ({"a.rsc": data + b" " * (512 * 1024)}, None),
+        ):
+            with self.subTest(files=list(files)):
+                self.assertEqual(read_archive("rimworld", self.archive(files)), wanted)
+                path = self.root / "scenario.tar.zst"
+                with tarfile.open(path, "w:zst") as archive:
+                    for name, value in files.items():
+                        entry = tarfile.TarInfo(name)
+                        entry.size = len(value)
+                        archive.addfile(entry, io.BytesIO(value))
+                self.assertEqual(read_archive("rimworld", path), wanted)
+
     def test_workshop_does_not_promote_a_lone_nested_about(self):
         game = GameMetadata("steam", 294100, 2, self.root)
         obj = payload(SteamMod("123", page_ok=True))
@@ -230,7 +295,7 @@ class ManifestTests(unittest.TestCase):
         other = payload(SteamMod("123", page_ok=True))
         other.manifest = Manifest(package="old.mod")
         game.remember_build(other.mod.item_id, other.manifest, int(other.mod.item_id), None)
-        self.assertEqual(list(game.resolved_after_scan()), [(23, obj.deps, ["123"])])
+        self.assertEqual(list(game.resolved_after_scan()), [(23, "45", obj.deps, ["123"], False)])
         read = payload(mod)
         read.ow_mod = {"build_id": 42}
         game.enrich(read)
